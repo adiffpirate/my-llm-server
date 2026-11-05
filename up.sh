@@ -21,7 +21,10 @@ Usage: ./up.sh [--list] [--dry-run] [--with-webui|--no-webui]
   --no-webui    Do not offer to install OpenWebUI.
 
 Environment overrides: LLM_HARDWARE, LLM_ENGINE, LLM_GPU_IDS, LLM_MODEL,
-LLM_PORT, LLM_BIND_ADDR, LLM_WITH_WEBUI, LLM_WEBUI_PORT.
+LLM_PORT, LLM_BIND_ADDR, LLM_WITH_WEBUI, LLM_WEBUI_PORT, LLM_PARALLEL,
+LLM_POOL_WORKERS, LLM_CONTEXT, LLM_KV, LLM_SPEED, LLM_MTP,
+LLM_BATCH_MTP, LLM_KV_RESIDENT, LLM_PREFILL, LLM_VRAM_RESERVE_MIB,
+LLM_EXPERT_CACHE, LLM_MAYA_ARENA_LOCK, LLM_MAYA_BUILD_JOBS, LLM_MAYA_ARCHS.
 EOF
 }
 
@@ -137,7 +140,16 @@ else
     if ((${#engines[@]} == 1)); then
         LLM_ENGINE="${engines[0]}"
     else
-        engine_idx="$(select_index "Choose an inference engine for $LLM_HARDWARE:" 1 "${engines[@]}")"
+        # Keep the original profile's engine as the default when a second
+        # engine is added; the menu still lists every choice.
+        default_engine=1
+        for i in "${!engines[@]}"; do
+            if [[ "${engines[$i]}" == "strata" ]]; then
+                default_engine=$((i + 1))
+                break
+            fi
+        done
+        engine_idx="$(select_index "Choose an inference engine for $LLM_HARDWARE:" "$default_engine" "${engines[@]}")"
         LLM_ENGINE="${engines[$engine_idx]}"
     fi
 fi

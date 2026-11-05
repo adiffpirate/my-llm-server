@@ -34,6 +34,8 @@ BIND_ADDR="${LLM_BIND_ADDR:-0.0.0.0}"
 # 16 GB GPU / 52 GB RAM host and still decodes well above 25 tokens/s.
 # Use LLM_CONTEXT=128k LLM_KV=int8 for more RAM headroom and better KV quality.
 CONTEXT="${LLM_CONTEXT:-256k}"
+CONTEXT_EXPLICIT=0
+[[ -n "${LLM_CONTEXT:-}" ]] && CONTEXT_EXPLICIT=1
 KV="${LLM_KV:-k8v4}"
 # Cap the experts copied into RAM. 41 GiB leaves enough room to start reliably
 # at 256K while keeping almost all experts resident; the coldest few are read
@@ -44,6 +46,37 @@ case "$POOL_WORKERS" in
     ""|auto|0) ;;
     *[!0-9]*) die "LLM_POOL_WORKERS must be a whole number, auto or 0." ;;
     *) ((POOL_WORKERS >= 1)) || die "LLM_POOL_WORKERS must be at least 1." ;;
+esac
+# Requests answered at the same time. Qwen stays at one; DeepSeek gets a
+# conservative default that still uses three of the engine's slots at 256K.
+PARALLEL="${LLM_PARALLEL:-}"
+# Qwen's draft layer (MTP) costs about 1.1 GiB of VRAM. Turning it off can be
+# the difference between one and several slots at 256K on a 16 GB card.
+MTP="${LLM_MTP:-}"
+case "$MTP" in
+    ""|on|off) ;;
+    *) die "LLM_MTP must be on, off, or empty." ;;
+esac
+# Qwen only: keep the whole KV in pinned RAM and only this many tokens of it
+# in VRAM. This frees several GiB for batch slots at 256K; it needs RAM.
+KV_RESIDENT="${LLM_KV_RESIDENT:-}"
+case "$KV_RESIDENT" in
+    "") ;;
+    *[!0-9]*) die "LLM_KV_RESIDENT must be a whole number of tokens." ;;
+    *) ((KV_RESIDENT >= 1024)) || die "LLM_KV_RESIDENT must be at least 1024 tokens." ;;
+esac
+BATCH_MTP="${LLM_BATCH_MTP:-}"
+case "$BATCH_MTP" in
+    ""|on|off) ;;
+    *) die "LLM_BATCH_MTP must be on, off, or empty." ;;
+esac
+# Qwen only: prompt chunk in tokens. A smaller chunk needs fewer lent expert
+# slots, which can keep the prompt path out of the SSD when VRAM is tight.
+PREFILL="${LLM_PREFILL:-}"
+case "$PREFILL" in
+    "") ;;
+    *[!0-9]*) die "LLM_PREFILL must be a whole number of tokens." ;;
+    *) ((PREFILL >= 128)) || die "LLM_PREFILL must be at least 128 tokens." ;;
 esac
 case "$KV" in
     int8|q4_0|k8v4|fp16) ;;
@@ -109,7 +142,6 @@ IS_DEEPSEEK=0
 # one per family so DeepSeek's engine settings (for example --experts) never
 # leak into a Qwen launch, or the other way round.
 PRESET="docker-$MODEL_FAMILY"
-
 if ((IS_DEEPSEEK)); then
     # DeepSeek's engine sizes its own RAM cache; the Qwen resident budget is not
     # one of its settings. `--speed` has no environment hook in the container
@@ -119,10 +151,27 @@ if ((IS_DEEPSEEK)); then
         full) STRATA_SET_VALUE="experts=6" ;;
         *) STRATA_SET_VALUE="experts=auto" ;;
     esac
-    if [[ "$POOL_WORKERS" =~ ^[0-9]+$ ]] && ((POOL_WORKERS >= 1)); then
-        warn "LLM_POOL_WORKERS only applies to the Qwen Strata engine; ignoring it for $MODEL_SIZE."
+
+    # One CPU thread per physical core is the engine default (about 15 here).
+    # Eight keeps PP/TG close while leaving the host usable and the power draw
+    # low; LLM_POOL_WORKERS=auto (or 0) restores the engine default.
+    case "$POOL_WORKERS" in
+        "") POOL_WORKERS=8 ;;
+        auto|0) POOL_WORKERS="" ;;
+    esac
+    if [[ -n "$POOL_WORKERS" ]]; then
+        STRATA_SET_VALUE+=" cpu_threads=$POOL_WORKERS"
     fi
-    POOL_WORKERS=""
+    # Three conversations is the 256K default on this card. Two leaves more
+    # VRAM for the expert cache; four is the most that usually fits.
+    case "$PARALLEL" in
+        "") PARALLEL=3 ;;
+        auto|0) PARALLEL=1 ;;
+    esac
+    [[ -z "$MTP" ]] || warn "LLM_MTP only applies to Qwen; ignoring it for $MODEL_SIZE."
+    [[ -z "$BATCH_MTP" ]] || warn "LLM_BATCH_MTP only applies to Qwen; ignoring it for $MODEL_SIZE."
+    [[ -z "$KV_RESIDENT" ]] || warn "LLM_KV_RESIDENT only applies to Qwen; ignoring it for $MODEL_SIZE."
+    [[ -z "$PREFILL" ]] || warn "LLM_PREFILL only applies to Qwen; ignoring it for $MODEL_SIZE."
 else
     # Measured on this profile: 4 workers keeps long-context PP/TG at the
     # default level while using about half the CPU. auto/0 restores the
@@ -132,9 +181,54 @@ else
         auto|0) POOL_WORKERS="" ;;
     esac
     [[ "$SPEED" == "auto" ]] || warn "LLM_SPEED only applies to DeepSeek models; ignoring it for $MODEL_SIZE."
+    # MTP is the Qwen draft layer. The container entrypoint has no MTP
+    # environment hook, so pass its path explicitly; off removes it.
+    [[ -n "$MTP" ]] || MTP=on
     STRATA_SET_VALUE="resident_budget_gib=$RESIDENT_BUDGET_GIB"
     if [[ -n "$POOL_WORKERS" ]]; then
         STRATA_SET_VALUE+=" pool_workers=$POOL_WORKERS"
+    fi
+    if [[ "$MTP" == "off" ]]; then
+        STRATA_SET_VALUE+=" mtp=off"
+    elif [[ "$MTP" == "on" ]]; then
+        STRATA_SET_VALUE+=" mtp=/data/Strata-data/mtp/rt"
+    fi
+    if [[ "$BATCH_MTP" == "on" ]]; then
+        STRATA_SET_VALUE+=" batch_mtp=1"
+    fi
+    if [[ -n "$KV_RESIDENT" ]]; then
+        STRATA_SET_VALUE+=" kv_resident=$KV_RESIDENT"
+    fi
+    if [[ -n "$PREFILL" ]]; then
+        STRATA_SET_VALUE+=" prefill=$PREFILL"
+    fi
+    # Qwen defaults to one request at a time on this profile. The engine can
+    # batch more, but that divides the KV cache between slots and costs VRAM.
+    case "$PARALLEL" in
+        "") PARALLEL=1 ;;
+        auto|0) PARALLEL=1 ;;
+    esac
+fi
+case "$PARALLEL" in
+    *[!0-9]*) die "LLM_PARALLEL must be a whole number from 1 to 8." ;;
+    *) ((PARALLEL >= 1 && PARALLEL <= 8)) || \
+        die "LLM_PARALLEL must be a whole number from 1 to 8." ;;
+esac
+
+# Two 256K slots do not fit this 16 GB card: the second session costs about
+# 3 GiB of VRAM and shrinks the expert cache from ~3,100 to ~700 slots, which
+# roughly doubles prompt time. The tuned two-request profile is 128K per slot.
+if ((!IS_DEEPSEEK && PARALLEL > 1)); then
+    if ((!CONTEXT_EXPLICIT)); then
+        CONTEXT=128k
+        ((SELECT_ONLY)) || log "Qwen parallel $PARALLEL: using 128K per slot (the tuned two-request profile)."
+    else
+        case "${CONTEXT,,}" in
+            256k|262144) warn "Qwen parallel $PARALLEL with 256K per slot leaves little VRAM for experts; expect much slower PP/TG. Use LLM_CONTEXT=128k for the tuned profile." ;;
+        esac
+    fi
+    if ((PARALLEL > 2)); then
+        warn "Qwen parallel above 2 at 128K leaves little VRAM for the expert cache; 2 is the tested maximum on this 16 GB card."
     fi
 fi
 
@@ -149,8 +243,9 @@ driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/nul
 driver_major="${driver%%.*}"
 [[ "$driver_major" =~ ^[0-9]+$ ]] || die "Unrecognized NVIDIA driver version: $driver"
 if ((driver_major >= 580)); then
-    IMAGE="ghcr.io/niko1221/strata:0.2.9-cuda13"
+    IMAGE="ghcr.io/niko1221/strata:0.2.11-cuda13"
 elif ((driver_major >= 575)); then
+    # 0.2.11 was published for CUDA 13 only; keep the last CUDA 12 image.
     IMAGE="ghcr.io/niko1221/strata:0.2.9-cuda12"
 else
     die "NVIDIA driver $driver is too old for Strata. Driver 575 or newer is required."
@@ -181,13 +276,26 @@ if ((DRY_RUN)); then
     KV_LINE="$KV KV, text only"
     ((IS_DEEPSEEK)) && KV_LINE="DeepSeek engine KV, text only"
     POOL_LINE=""
-    [[ -n "$POOL_WORKERS" && "$IS_DEEPSEEK" == "0" ]] && POOL_LINE="Pool workers: $POOL_WORKERS"$'\n'
+    if [[ -n "$POOL_WORKERS" ]]; then
+        if ((IS_DEEPSEEK)); then
+            POOL_LINE="CPU threads: $POOL_WORKERS"$'\n'
+        else
+            POOL_LINE="Pool workers: $POOL_WORKERS"$'\n'
+        fi
+    fi
+    PARALLEL_LINE="Parallel:    $PARALLEL request(s) at a time"$'\n'
+    MTP_LINE=""
+    if [[ "$MTP" == "off" ]]; then
+        MTP_LINE="Drafting:    off"$'\n'
+    elif [[ -n "$MTP" ]]; then
+        MTP_LINE="Drafting:    auto (DFlash2; MTP for batch slots)"$'\n'
+    fi
     cat <<EOF
 Hardware:    $HARDWARE
 Engine:      $ENGINE
 Model:       $MODEL_FAMILY / $MODEL_SIZE
 Context:     $CONTEXT ($KV_LINE)
-${SPEED_LINE}${POOL_LINE}Image:       $IMAGE
+${SPEED_LINE}${POOL_LINE}${PARALLEL_LINE}${MTP_LINE}Image:       $IMAGE
 Service:     $UNIT
 Container:   $CONTAINER
 API:         http://$BIND_ADDR:$HOST_PORT/v1
@@ -208,9 +316,9 @@ fi
 ensure_api_key
 API_KEY="$(cat "$API_KEY_FILE")"
 
-TEMPLATE_VERSION=6
+TEMPLATE_VERSION=9
 CONFIG_SIG="$(config_signature "$TEMPLATE_VERSION" "$IMAGE" "$MODEL_FAMILY" "$MODEL_SIZE" \
-    "$CONTEXT" "$KV" "$SPEED" "$STRATA_SET_VALUE" "$PRESET" "$BIND_ADDR" "$HOST_PORT" "$GPU_IDS" "$API_KEY")"
+    "$CONTEXT" "$KV" "$SPEED" "$STRATA_SET_VALUE" "$PARALLEL" "$MTP" "$PRESET" "$BIND_ADDR" "$HOST_PORT" "$GPU_IDS" "$API_KEY")"
 HEALTH_URL="http://127.0.0.1:${HOST_PORT}/health"
 
 print_summary() {
@@ -219,13 +327,26 @@ print_summary() {
     KV_LINE="$KV KV, text only"
     ((IS_DEEPSEEK)) && KV_LINE="DeepSeek engine KV, text only"
     POOL_LINE=""
-    [[ -n "$POOL_WORKERS" && "$IS_DEEPSEEK" == "0" ]] && POOL_LINE="Pool workers: $POOL_WORKERS"$'\n'
+    if [[ -n "$POOL_WORKERS" ]]; then
+        if ((IS_DEEPSEEK)); then
+            POOL_LINE="CPU threads: $POOL_WORKERS"$'\n'
+        else
+            POOL_LINE="Pool workers: $POOL_WORKERS"$'\n'
+        fi
+    fi
+    MTP_LINE=""
+    if [[ "$MTP" == "off" ]]; then
+        MTP_LINE="Drafting:    off"$'\n'
+    elif [[ -n "$MTP" ]]; then
+        MTP_LINE="Drafting:    auto (DFlash2; MTP for batch slots)"$'\n'
+    fi
     cat <<EOF
 
 Strata service: $UNIT
 Model:       $MODEL_FAMILY / $MODEL_SIZE
 Context:     $CONTEXT ($KV_LINE)
-${SPEED_LINE}${POOL_LINE}API:         http://$BIND_ADDR:$HOST_PORT/v1
+${SPEED_LINE}${POOL_LINE}Parallel:    $PARALLEL request(s) at a time
+${MTP_LINE}API:         http://$BIND_ADDR:$HOST_PORT/v1
 Logs:        journalctl --user -u $UNIT -f
 Container:   docker logs -f $CONTAINER
 EOF
@@ -235,7 +356,9 @@ EOF
 }
 
 # Reloading Strata page-locks tens of GB of experts, which takes minutes at
-# 256K. If nothing changed, leave the running service alone.
+# 256K. If nothing changed, leave the running service alone. DeepSeek without
+# the parallel Control is not "nothing changed": reinstall so the update can
+# be retried.
 if [[ "${LLM_FORCE_REINSTALL:-0}" != "1" ]] && \
    [[ "$(stored_config_signature "$SERVICE_DIR/.env")" == "$CONFIG_SIG" ]] && \
    systemctl --user is-active --quiet "$UNIT"; then
@@ -297,10 +420,14 @@ log "Checking the model plan with Strata (nothing is downloaded by --plan)."
 plan_cmd=(docker run --rm --runtime=nvidia
     -e NVIDIA_VISIBLE_DEVICES="$GPU_IDS"
     -e NVIDIA_DRIVER_CAPABILITIES=compute,utility
-    -v "$VOLUME:/data"
-    "$IMAGE" strata launch --plan --family "$MODEL_FAMILY" --model "$MODEL_SIZE"
-    --context "$CONTEXT" --vision off --tune skip --kv "$KV")
-[[ -n "$STRATA_SET_VALUE" ]] && plan_cmd+=(--set "$STRATA_SET_VALUE")
+    -v "$VOLUME:/data")
+plan_cmd+=("$IMAGE" strata launch --plan --family "$MODEL_FAMILY" --model "$MODEL_SIZE"
+    --context "$CONTEXT" --vision off --tune skip --kv "$KV" --parallel "$PARALLEL")
+if [[ -n "$STRATA_SET_VALUE" ]]; then
+    for kv in $STRATA_SET_VALUE; do
+        plan_cmd+=(--set "$kv")
+    done
+fi
 if ! "${plan_cmd[@]}"; then
     warn "Strata's plan reports that $MODEL_SIZE does not fit this host comfortably."
     warn "Continuing as requested; Strata may use its low-RAM/SSD mode, which is much slower."
@@ -319,6 +446,8 @@ KV=$KV
 SPEED=$SPEED
 STRATA_SET=$STRATA_SET_VALUE
 PRESET=$PRESET
+PARALLEL=$PARALLEL
+MTP=$MTP
 POOL_WORKERS=$POOL_WORKERS
 RESIDENT_BUDGET_GIB=$RESIDENT_BUDGET_GIB
 HOST_PORT=$HOST_PORT
@@ -345,7 +474,7 @@ services:
       CONTEXT: ${CONTEXT}
       KV: ${KV}
       PRESET: ${PRESET}
-      PARALLEL: "1"
+      PARALLEL: "${PARALLEL}"
       VISION: "off"
       TUNE: "skip"
       STRATA_SET: "${STRATA_SET}"
