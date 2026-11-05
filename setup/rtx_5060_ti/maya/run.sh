@@ -64,8 +64,8 @@ SERVICE_DIR="$SERVICE_CONFIG/$UNIT"
 # SSD; Maya-XS is the only sensible default.
 models=(glm-maya-xs glm-maya-s24)
 labels=(
-    "Maya-XS - GLM-5.3-Flash, 73 GB, recommended for this 16 GB card and 52 GB RAM"
-    "Maya-S24 - GLM-5.3-Flash, 95 GB, 4-bit attention, for cards of 24 GB or less; more SSD reads here"
+    "Maya-XS - GLM-5.3-Flash, 73 GB, 1-bit experts; tested ~11-15 tok/s on this 16 GB card"
+    "Maya-S24 - GLM-5.3-Flash, 95 GB, 4-bit attention; more RAM/SSD reads here"
 )
 
 selected=-1
@@ -80,7 +80,7 @@ if [[ -n "${LLM_MODEL:-}" ]]; then
     done
     ((selected >= 0)) || die "Unknown Project Maya model '$LLM_MODEL'. Choices: ${models[*]}."
 else
-    selected="$(select_index "Choose a Project Maya GLM-5.3-Flash model:" 1 "${labels[@]}")"
+    selected="$(select_index "Choose a Project Maya GLM-5.3-Flash model (staging):" 1 "${labels[@]}")"
 fi
 MODEL_KEY="${models[$selected]}"
 

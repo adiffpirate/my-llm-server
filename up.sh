@@ -142,6 +142,20 @@ else
     else
         # Keep the original profile's engine as the default when a second
         # engine is added; the menu still lists every choice.
+        declare -a engine_labels=()
+        for engine in "${engines[@]}"; do
+            case "$engine" in
+                strata)
+                    engine_labels+=("strata - Strata: Qwen3.8-Flash-Next + DeepSeek (recommended daily driver)")
+                    ;;
+                maya)
+                    engine_labels+=("maya - Project Maya: GLM-5.3-Flash (staging test; slower on this host)")
+                    ;;
+                *)
+                    engine_labels+=("$engine")
+                    ;;
+            esac
+        done
         default_engine=1
         for i in "${!engines[@]}"; do
             if [[ "${engines[$i]}" == "strata" ]]; then
@@ -149,7 +163,7 @@ else
                 break
             fi
         done
-        engine_idx="$(select_index "Choose an inference engine for $LLM_HARDWARE:" "$default_engine" "${engines[@]}")"
+        engine_idx="$(select_index "Choose an inference engine for $LLM_HARDWARE:" "$default_engine" "${engine_labels[@]}")"
         LLM_ENGINE="${engines[$engine_idx]}"
     fi
 fi
