@@ -37,6 +37,16 @@ CONTEXT="${LLM_CONTEXT:-256k}"
 CONTEXT_EXPLICIT=0
 [[ -n "${LLM_CONTEXT:-}" ]] && CONTEXT_EXPLICIT=1
 KV="${LLM_KV:-k8v4}"
+# Pictures: Qwen reads them with the engine's picture reader (mmproj) on the
+# CPU by default. On this 16 GB card the GPU reader reserves ~0.7 GiB of VRAM
+# (plus the encoder's share) from the expert cache; the CPU reader costs about
+# 0.9 GB of RAM and no VRAM.
+# DeepSeek keeps its own engine's pictures off to preserve the text profile.
+VISION="${LLM_VISION:-}"
+case "$VISION" in
+    ""|off|on|cpu|gpu) ;;
+    *) die "LLM_VISION must be off, on, cpu or gpu." ;;
+esac
 # Cap the experts copied into RAM. 41 GiB leaves enough room to start reliably
 # at 256K while keeping almost all experts resident; the coldest few are read
 # from the SSD when a token routes to them.
@@ -138,6 +148,13 @@ MODEL_FAMILY="${families[$selected]}"
 NEED_GB="${disk_gb[$selected]}"
 IS_DEEPSEEK=0
 [[ "$MODEL_FAMILY" == "deepseek41" ]] && IS_DEEPSEEK=1
+if [[ -z "$VISION" ]]; then
+    if ((IS_DEEPSEEK)); then
+        VISION=off
+    else
+        VISION=cpu
+    fi
+fi
 # The container entrypoint stores launch settings in one preset per name. Keep
 # one per family so DeepSeek's engine settings (for example --experts) never
 # leak into a Qwen launch, or the other way round.
@@ -243,10 +260,10 @@ driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/nul
 driver_major="${driver%%.*}"
 [[ "$driver_major" =~ ^[0-9]+$ ]] || die "Unrecognized NVIDIA driver version: $driver"
 if ((driver_major >= 580)); then
-    IMAGE="ghcr.io/niko1221/strata:0.2.11-cuda13"
+    IMAGE="ghcr.io/niko1221/strata:0.2.13-cuda13"
 elif ((driver_major >= 575)); then
-    # 0.2.11 was published for CUDA 13 only; keep the last CUDA 12 image.
-    IMAGE="ghcr.io/niko1221/strata:0.2.9-cuda12"
+    # 0.2.13 is published for CUDA 12 as well.
+    IMAGE="ghcr.io/niko1221/strata:0.2.13-cuda12"
 else
     die "NVIDIA driver $driver is too old for Strata. Driver 575 or newer is required."
 fi
@@ -270,11 +287,23 @@ if [[ -n "$volume_path" ]]; then
     fi
 fi
 
+pictures_words() {
+    case "$VISION" in
+        off) printf 'pictures off' ;;
+        cpu) printf 'pictures on, reader on the CPU' ;;
+        gpu) printf 'pictures on, reader on the GPU' ;;
+        on)  printf 'pictures on, reader chosen by Strata' ;;
+    esac
+}
+
 if ((DRY_RUN)); then
     SPEED_LINE=""
     ((IS_DEEPSEEK)) && SPEED_LINE="Speed:       $SPEED (experts per word)"$'\n'
-    KV_LINE="$KV KV, text only"
-    ((IS_DEEPSEEK)) && KV_LINE="DeepSeek engine KV, text only"
+    if ((IS_DEEPSEEK)); then
+        KV_LINE="DeepSeek engine KV, $(pictures_words)"
+    else
+        KV_LINE="$KV KV, $(pictures_words)"
+    fi
     POOL_LINE=""
     if [[ -n "$POOL_WORKERS" ]]; then
         if ((IS_DEEPSEEK)); then
@@ -316,16 +345,19 @@ fi
 ensure_api_key
 API_KEY="$(cat "$API_KEY_FILE")"
 
-TEMPLATE_VERSION=9
+TEMPLATE_VERSION=11
 CONFIG_SIG="$(config_signature "$TEMPLATE_VERSION" "$IMAGE" "$MODEL_FAMILY" "$MODEL_SIZE" \
-    "$CONTEXT" "$KV" "$SPEED" "$STRATA_SET_VALUE" "$PARALLEL" "$MTP" "$PRESET" "$BIND_ADDR" "$HOST_PORT" "$GPU_IDS" "$API_KEY")"
+    "$CONTEXT" "$KV" "$VISION" "$SPEED" "$STRATA_SET_VALUE" "$PARALLEL" "$MTP" "$PRESET" "$BIND_ADDR" "$HOST_PORT" "$GPU_IDS" "$API_KEY")"
 HEALTH_URL="http://127.0.0.1:${HOST_PORT}/health"
 
 print_summary() {
     SPEED_LINE=""
     ((IS_DEEPSEEK)) && SPEED_LINE="Speed:       $SPEED (experts per word)"$'\n'
-    KV_LINE="$KV KV, text only"
-    ((IS_DEEPSEEK)) && KV_LINE="DeepSeek engine KV, text only"
+    if ((IS_DEEPSEEK)); then
+        KV_LINE="DeepSeek engine KV, $(pictures_words)"
+    else
+        KV_LINE="$KV KV, $(pictures_words)"
+    fi
     POOL_LINE=""
     if [[ -n "$POOL_WORKERS" ]]; then
         if ((IS_DEEPSEEK)); then
@@ -422,7 +454,7 @@ plan_cmd=(docker run --rm --runtime=nvidia
     -e NVIDIA_DRIVER_CAPABILITIES=compute,utility
     -v "$VOLUME:/data")
 plan_cmd+=("$IMAGE" strata launch --plan --family "$MODEL_FAMILY" --model "$MODEL_SIZE"
-    --context "$CONTEXT" --vision off --tune skip --kv "$KV" --parallel "$PARALLEL")
+    --context "$CONTEXT" --vision "$VISION" --tune skip --kv "$KV" --parallel "$PARALLEL")
 if [[ -n "$STRATA_SET_VALUE" ]]; then
     for kv in $STRATA_SET_VALUE; do
         plan_cmd+=(--set "$kv")
@@ -443,6 +475,7 @@ MODEL_FAMILY=$MODEL_FAMILY
 MODEL_SIZE=$MODEL_SIZE
 CONTEXT=$CONTEXT
 KV=$KV
+VISION=$VISION
 SPEED=$SPEED
 STRATA_SET=$STRATA_SET_VALUE
 PRESET=$PRESET
@@ -475,7 +508,7 @@ services:
       KV: ${KV}
       PRESET: ${PRESET}
       PARALLEL: "${PARALLEL}"
-      VISION: "off"
+      VISION: "${VISION}"
       TUNE: "skip"
       STRATA_SET: "${STRATA_SET}"
       API_KEY: ${API_KEY}

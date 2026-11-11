@@ -63,6 +63,7 @@ LLM_ENGINE=maya LLM_MODEL=glm-maya-s24 ./up.sh     # 95 GB, 4-bit attention
 LLM_ENGINE=maya LLM_CONTEXT=64k ./up.sh            # more context on the Maya profile
 LLM_PARALLEL=2 ./up.sh                  # tuned Qwen two-request profile: 2 x 128K slots, MTP on
 LLM_PARALLEL=1 ./up.sh                  # best single-request profile: 256K, one slot
+LLM_VISION=off ./up.sh                  # text only: no picture reader (~0.9 GB of RAM saved)
 LLM_MODEL=IST-DAS-2.00bpw ./up.sh       # DeepSeek V4.1 Flash (257 GB download)
 LLM_SPEED=full LLM_MODEL=IST-DAS-2.00bpw ./up.sh  # all 6 experts per word
 LLM_PARALLEL=3 LLM_MODEL=IST-DAS-2.00bpw ./up.sh  # 3 concurrent DeepSeek requests (profile default)
@@ -72,7 +73,7 @@ LLM_CONTEXT=256k LLM_KV=k8v4 ./up.sh    # larger context, smaller KV
 LLM_POOL_WORKERS=8 ./up.sh              # Qwen: fastest short/medium prompts (default 4); DeepSeek: CPU threads (default 8)
 ```
 
-Defaults such as model, context, KV mode, parallel requests and resident budget are set per engine in `setup/<hardware>/<engine>/run.sh`; the environment variables above override them. Qwen defaults to 256K and one slot; `LLM_PARALLEL=2` automatically uses **128K per slot**, because two 256K slots do not fit this 16 GB card. DeepSeek defaults to 3 conversations. `auto` or `0` means one at a time.
+Defaults such as model, context, KV mode, picture setting, parallel requests and resident budget are set per engine in `setup/<hardware>/<engine>/run.sh`; the environment variables above override them. Qwen defaults to 256K, one slot, and pictures on with the reader on the CPU; `LLM_PARALLEL=2` automatically uses **128K per slot**, because two 256K slots do not fit this 16 GB card. DeepSeek defaults to 3 conversations and pictures off. `auto` or `0` means one at a time.
 
 If more than one GPU/hardware combination matches, `up.sh` asks which one to use. Each engine's `run.sh` then asks for the model unless `LLM_MODEL` is set. When a hardware profile has both Strata and Maya, the engine menu defaults to **strata** (the daily driver) and lists **maya** as the opt-in path.
 
@@ -115,13 +116,13 @@ Because lingering is enabled, the services start at boot without a login session
 Pinned images:
 
 ```text
-ghcr.io/niko1221/strata:0.2.11-cuda13         Strata (CUDA 13, driver 580+)
+ghcr.io/niko1221/strata:0.2.13-cuda13         Strata (CUDA 13, driver 580+)
 ghcr.io/ggml-org/llama.cpp:server-cuda-b5343   llama.cpp
 ghcr.io/open-webui/open-webui:v0.13.0         OpenWebUI
 project-maya-5060ti:1.1.54-cuda13             Project Maya (built locally from v1.1.54)
 ```
 
-The Strata image is the newest published CUDA 13 Docker image and carries Control and engine **0.1.57**. The CUDA 12 fallback stays at `0.2.9-cuda12` because 0.2.11 was not published for CUDA 12.
+The Strata image is the newest published CUDA 13 Docker image and carries Control and engine **0.1.59**. The CUDA 12 fallback is `0.2.13-cuda12`, which 0.2.13 also publishes.
 
 ## Endpoints
 
@@ -174,7 +175,7 @@ docker ps
 
 ## Model notes
 
-The Strata profile defaults to `qwen / IQ3_S`, text only, with a 256K context, `k8v4` KV cache, the DFlash2 drafter, and a capped resident expert cache. Those defaults are the best single-request profile; other machines can override them:
+The Strata profile defaults to `qwen / IQ3_S` with pictures on and the reader on the CPU, a 256K context, `k8v4` KV cache, the DFlash2 drafter, and a capped resident expert cache. The reader is about 0.9 GB of RAM and no VRAM; on this 16 GB card `LLM_VISION=gpu` would reserve roughly 0.7 GiB of VRAM plus the encoder, taking that space from the expert cache, so `cpu` is the profile default. Those defaults are the best single-request profile; other machines can override them:
 
 ```bash
 LLM_CONTEXT=128k LLM_KV=int8 ./up.sh --with-webui   # more RAM headroom
@@ -198,11 +199,11 @@ Two 256K slots do not fit: the second slot session takes about 3 GiB, shrinking 
 
 `run.sh` chooses 128K automatically when `LLM_PARALLEL>1` and `LLM_CONTEXT` is not set. Setting `LLM_CONTEXT=256k LLM_PARALLEL=2` explicitly is allowed but warns; expect roughly 2–3× slower prompt processing and a starved second slot. 256K remains the default for one slot.
 
-The 0.2.11 upgrade (engine 0.1.57, DFlash2) is a clear win for the single-slot profile: on the same 256K setup, short prompts went from 303 to 440 tok/s PP (+45%) and 53 to 61 tok/s TG (+14%); at 128K, TG rose from 51 to 63 tok/s (+24%). The 32K row was unchanged within noise (1,115 → 1,148 PP, 51.9 TG). DFlash2 also uses about 0.5 GiB less VRAM than MTP, so the expert cache grows from 3,115 to 3,380 slots.
+The 0.2.11 upgrade (engine 0.1.57, DFlash2) is a clear win for the single-slot profile: on the same 256K setup, short prompts went from 303 to 440 tok/s PP (+45%) and 53 to 61 tok/s TG (+14%); at 128K, TG rose from 51 to 63 tok/s (+24%). The 32K row was unchanged within noise (1,115 → 1,148 PP, 51.9 TG). DFlash2 also uses about 0.5 GiB less VRAM than MTP, so the expert cache grows from 3,115 to 3,380 slots. The later 0.2.13 upgrade (engine 0.1.59) was neutral for prompt processing and about +3% generation at 128K; the vision-enabled comparison is in `setup/rtx_5060_ti/README.md`.
 
 The same menu also offers DeepSeek-V4.1-Flash 1017 (`LLM_MODEL=IST-DAS-1.75bpw`, `IST-DAS-2.00bpw` or `IST-DAS-2.25bpw`, or the aliases `deepseek`, `1.75bpw`, `2.00bpw`, `2.25bpw`). These are separate 4-shard IST-DAS sets plus a shared 111 GB n-gram table: 239, 257 and 274 GB of disk, and at least 34, 40 and 44 GB of RAM. On a 16 GB card most experts run on the CPU, so generation is measured in single-digit tokens per second. DeepSeek has its own engine package and sizes its own RAM cache; `LLM_RESIDENT_BUDGET_GIB` does not apply to it. `LLM_SPEED=auto|faster|full` selects the engine default (5 experts on 16 GB cards), 5 experts, or all 6; its context can go up to 1M (128K and 256K were tested here).
 
-`LLM_PARALLEL=N` (1–8) asks DeepSeek for N conversations at once; the profile default is **3**. Each extra conversation keeps its own attention memory in VRAM: about 0.34 GB at 256K, so 2 extra slots cost about 0.68 GB. That memory comes out of the expert cache, and the engine runs fewer conversations than asked if the buffers do not fit. Two is the conservative choice for more expert cache and faster single answers; four is the most a 16 GB card usually holds. The 0.2.11 image carries Control and engine 0.1.57; the DeepSeek engine package is fetched on its first launch.
+`LLM_PARALLEL=N` (1–8) asks DeepSeek for N conversations at once; the profile default is **3**. Each extra conversation keeps its own attention memory in VRAM: about 0.34 GB at 256K, so 2 extra slots cost about 0.68 GB. That memory comes out of the expert cache, and the engine runs fewer conversations than asked if the buffers do not fit. Two is the conservative choice for more expert cache and faster single answers; four is the most a 16 GB card usually holds. The 0.2.13 image carries Control and engine 0.1.59; the DeepSeek engine package is fetched on its first launch.
 
 DeepSeek stores its files under `Strata-data/models/deepseek-v4.1-flash-<size>/`. The shared n-gram table and drafter are reused when switching between the three sizes.
 
@@ -210,7 +211,7 @@ DeepSeek stores its files under `Strata-data/models/deepseek-v4.1-flash-<size>/`
 
 The resident budget (`LLM_RESIDENT_BUDGET_GIB`) trades RAM headroom against SSD reads. Removing it makes Strata page-lock all experts on every start, which is much slower on memory-tight hosts and can hit Strata's load timeout. Answers are the same either way.
 
-The first Qwen Strata install needs about 140 GB free: the download, the prepared pack, and the draft layer. Afterwards the prepared model occupies about 140 GB, and reinstalling does not need that space again. The installer checks for the selected model in the volume before enforcing the disk requirement; DeepSeek sizes are listed above.
+The first Qwen Strata install needs about 140 GB free: the download, the prepared pack, and the draft layer, plus about 0.9 GB for the picture reader when pictures are on. Afterwards the prepared model occupies about 140 GB, and reinstalling does not need that space again. The installer checks for the selected model in the volume before enforcing the disk requirement; DeepSeek sizes are listed above.
 
 Strata's documentation estimates about 54.8 GB of model memory plus about 10 GB for the system. If the host has less, Strata uses its low-RAM mode and reads some experts from the SSD. The first start downloads/prepares tens of GB and can take an hour or more. Watch it with:
 
@@ -252,7 +253,7 @@ It accepts `--base`, `--key-file`, `--model`, `--timeout` and `--out`. The measu
 - Service does not start: `systemctl --user status llm-server`, `journalctl --user -u llm-server -n 100`, then `docker logs --tail 100 <container>`.
 - Docker commands report "permission denied" or the rootful daemon: export the rootless socket first (`export DOCKER_HOST="unix://${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/docker.sock"`).
 - First start stops with a disk error: free space or pick a smaller model (`LLM_MODEL=IQ2_XS ./up.sh`).
-- DeepSeek still answers one request at a time: the installer could not fetch Strata Control or the DeepSeek engine 0.1.57. Rerun `./up.sh` with network access; the model files are kept. `docker logs <container> | grep -i parallel` also shows the engine's own slot count.
+- DeepSeek still answers one request at a time: the installer could not fetch Strata Control or the DeepSeek engine 0.1.59. Rerun `./up.sh` with network access; the model files are kept. `docker logs <container> | grep -i parallel` also shows the engine's own slot count.
 - Project Maya image build fails on the first install: free RAM/disk and rerun `LLM_ENGINE=maya ./up.sh`. The source checkout is kept in `~/.local/state/llm-server/maya-src`; the model is not downloaded until the image builds.
 - Project Maya is very slow or reads the SSD constantly: expected on this 16 GB / 52 GB host, which is below Maya-XS's documented 24 GB / 64 GB envelope. Keep 32K context and one request, and stop other memory-heavy programs. A load killed with no OOM message is usually `systemd-oomd`.
 - OpenWebUI is up but lists no model: the model service must be healthy first; check `curl -H "Authorization: Bearer $(cat ~/.config/llm-server/api-key)" http://127.0.0.1:8080/v1/models`.

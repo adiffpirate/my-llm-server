@@ -4,9 +4,10 @@ Setup for a 16 GB RTX 5060 Ti. `hardware.conf` matches GPUs named `RTX 5060 Ti` 
 
 ## Defaults
 
-- Strata `qwen / IQ3_S`, text only (vision off)
+- Strata `qwen / IQ3_S`, pictures on with the reader on the CPU
 - 256K context (`LLM_CONTEXT=256k`), DFlash2 drafter (MTP fallback for batch slots)
 - Qwen: `k8v4` KV cache, single parallel slot (`LLM_PARALLEL=1`)
+- Pictures: `LLM_VISION=cpu` (Qwen default; the reader loads with the server and stays resident, using about 0.9 GB of RAM and no VRAM). `off` disables pictures, `gpu` moves the reader to the card, and `on` lets Strata choose
 - Qwen parallel profile: `LLM_PARALLEL=2`, automatically 128K per slot
 - `LLM_RESIDENT_BUDGET_GIB=41`
 - `LLM_POOL_WORKERS=4` (measured power/speed knee; `auto` or `0` restores the engine default)
@@ -17,7 +18,7 @@ These are the settings the installer uses; override them with the `LLM_*` enviro
 
 ## Reference measurements
 
-Measured on a test host with an RTX 5060 Ti 16 GB, driver 595, 52 GB RAM and 200 GB disk, with the model loaded and OpenWebUI running. Prompt processing and generation use 256 generated tokens for the long-context rows.
+Measured on a test host with an RTX 5060 Ti 16 GB, driver 595, 52 GB RAM and 200 GB disk, with the model loaded and OpenWebUI running. Prompt processing and generation use 256 generated tokens for the long-context rows. The measurements are text-only; picture decoding was not benchmarked.
 
 | Prompt | Prompt processing | Generation |
 | ---: | ---: | ---: |
@@ -87,6 +88,19 @@ The upgrade from the 0.2.9 image (engine 0.1.55, MTP) to 0.2.11 (engine 0.1.57, 
 
 DFlash2 uses 625 MiB of VRAM instead of the MTP layer's ~1.1 GiB, so the expert cache grows from 3,115 to 3,380 slots. The 32K/128K rows are single runs; short-prompt PP/TG repeated consistently. The upgrade is clearly worth keeping.
 
+### Strata 0.2.11 vs 0.2.13 (CPU vision)
+
+Measured on the same host with OpenWebUI stopped and the profile defaults after enabling pictures (reader on the CPU), then upgrading the image from `0.2.11-cuda13` (engine 0.1.57) to `0.2.13-cuda13` (engine 0.1.59). `bench.py` sent ~1K, ~32K, ~128K and ~245K-token prompts and generated 256 tokens; each benchmark invocation started with its calibration request. The 0.2.11 rows are the mean of 1 run (1K/245K) or 3 runs (32K/128K); the 0.2.13 rows use 4 runs at 32K/128K and 1 run at 245K. The 1K 0.2.13 figure is the mean of the three warm runs; the first request after the restart measured 447/58.7 and is excluded as a cold start. Raw rows: `bench-results.jsonl`.
+
+| Prompt | 0.2.11 PP | 0.2.13 PP | PP change | 0.2.11 TG | 0.2.13 TG | TG change |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ~1K | 466.1 tok/s | 485.2 tok/s | +4.1% | 62.3 tok/s | 71.7 tok/s | +15.1% |
+| ~32K | 1,320.4 tok/s | 1,313.3 tok/s | -0.5% | 69.1 tok/s | 69.0 tok/s | -0.1% |
+| ~128K | 1,282.3 tok/s | 1,281.2 tok/s | -0.1% | 68.7 tok/s | 71.0 tok/s | +3.3% |
+| ~245K | 1,228.2 tok/s | 1,223.0 tok/s | -0.4% | 66.1 tok/s | 67.9 tok/s | +2.7% |
+
+The upgrade is neutral for prompt processing and for 32K generation; the repeatable gain is about 3% generation at 128K (ranges did not overlap: 0.2.11 67.7–69.4, 0.2.13 70.6–71.4 tok/s). The 245K row is a single run per version and the 1K row has only one 0.2.11 sample, so treat those two as indicative. Nothing regressed beyond run-to-run noise. The CPU picture reader added about 1.1 GiB RSS and no VRAM; `/health` reports `"images": true`, and a solid-red test image was answered "Red".
+
 ### DeepSeek V4.1-Flash
 
 Measured on the same host with `LLM_MODEL=IST-DAS-2.00bpw`, OpenWebUI stopped, vision off, and the engine's default `Faster` mode (5 of 6 experts per word). The DeepSeek engine uses its own `fp4` KV cache; `LLM_KV` does not change it. DSpark reported `off` for these runs.
@@ -107,7 +121,7 @@ The profile asks DeepSeek for **3 conversations at once** (`LLM_PARALLEL=3`) and
 - Each conversation keeps its own attention memory at the full 256K context, so the context is not divided between slots (unlike Qwen's `--parallel`, which splits its KV batch). The extra memory is about **0.34 GB per slot at 256K**: 0.34 GB for a second slot, 0.68 GB for the other two at 3, 1.02 GB at 4.
 - That memory comes out of the expert cache. Two slots leave the single-answer path closest to the measurements above; three is the balance this profile uses; four is the most a 16 GB card usually holds. The engine reduces the number of conversations itself if the buffers do not fit and says so in its log.
 - Upstream measured `--parallel` on 32 GB and 48 GB cards, not on a 16 GB card. A single conversation was not slower with the flag there; here the smaller expert cache can still move PP/TG a little. Measure with `bench.py` and two to four clients before keeping 4.
-- The 0.2.11 image carries Control and engine 0.1.57, which supports DeepSeek `--parallel`. The DeepSeek engine package is separate and is fetched on the first DeepSeek launch.
+- The 0.2.13 image carries Control and engine 0.1.59; DeepSeek `--parallel` is supported. The DeepSeek engine package is separate and is fetched on the first DeepSeek launch.
 - Eight CPU threads is a power compromise: DeepSeek's PP is CPU/SSD-bound, so `LLM_POOL_WORKERS=4` saves more energy but costs more PP/TG; `auto` is fastest and uses about twice the CPU.
 
 ### Project Maya / GLM-5.3-Flash
@@ -152,10 +166,10 @@ This directory is deliberately pinned to the RTX 5060 Ti: it builds CUDA code on
 
 ## Memory and disk
 
-- Qwen at 256K with OpenWebUI running leaves about **4 GB** of RAM available; avoid other large programs on a 52 GB host.
+- Qwen at 256K with OpenWebUI running leaves about **4 GB** of RAM available without pictures; the CPU picture reader adds about **0.9 GB** (no VRAM), leaving roughly 3 GB. Avoid other large programs on a 52 GB host; `LLM_VISION=off` restores the text-only footprint.
 - DeepSeek V4.1-Flash 2.00 bpw at 256K leaves about **14 GB** of RAM available (38 GB used, 18 GB buff/cache) with OpenWebUI stopped, and uses 15.4 of 16.3 GB of VRAM.
 - For more headroom use `LLM_CONTEXT=128k LLM_KV=int8` (Qwen). DeepSeek uses its own `fp4` KV cache, so `LLM_KV` does not apply.
-- The prepared Qwen model occupies about **140 GB**. The first install needs roughly that much free space; reinstalls detect the existing model and skip the check.
+- The prepared Qwen model occupies about **140 GB**, plus about **0.9 GB** for the picture reader when pictures are on. The first install needs roughly that much free space; reinstalls detect the existing model and skip the check.
 - DeepSeek 2.00 bpw downloads 256.8 GB and occupies about **240 GiB (257 GB)**. The 1.75 bpw and 2.25 bpw sets need 239 GB and 274 GB of disk, and at least 34 GB and 44 GB of RAM.
 - Project Maya Maya-XS downloads 73.4 GB (two pinned shards); the pack adds about 1 GB. Maya-S24 downloads 94.7 GB in three shards. The image build also needs roughly 20 GB of free disk for the image and build cache.
 - Project Maya at 32K with Maya-XS uses about 43.7 GiB of RAM (a 40.42 GB pinned expert tier) and 15.2 of 16.3 GB of VRAM.
