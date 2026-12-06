@@ -270,6 +270,10 @@ http_matches() {
     curl -fsS --max-time 5 "$url" 2>/dev/null | grep -Eq -- "$pattern"
 }
 
+http_ok() {
+    curl -fsS --max-time 5 "$1" >/dev/null 2>&1
+}
+
 ensure_secret_file() {
     local file="$1"
     mkdir -p "$LLM_CONFIG"

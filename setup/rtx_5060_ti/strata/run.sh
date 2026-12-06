@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
-# Strata / Qwen3.8-Flash-Next installer for a 16 GB RTX 5060 Ti.
+# Strata installer for a 16 GB RTX 5060 Ti.
+#
+# Models:
+#   - Qwen3.8-Flash-Next (IQ3_S and smaller quants)
+#   - DeepSeek-V4.1-Flash 1017 (IST-DAS 1.75/2.00/2.25 bpw)
+#   - Qwen4-35B-A3B UD-Q4_K_XL (Unsloth GGUF, MTP, CPU vision)
+#
+# Qwen4 uses the same host model folder as the llama.cpp profile
+# (models/qwen4). Strata prepares trunk40.gguf, the MTP runtime and the pack
+# beside the shards on the first start.
 
 set -Eeuo pipefail
 
@@ -30,13 +39,33 @@ ENGINE="$(basename "$SCRIPT_DIR")"
 GPU_IDS="${LLM_GPU_IDS:-all}"
 HOST_PORT="${LLM_PORT:-8080}"
 BIND_ADDR="${LLM_BIND_ADDR:-0.0.0.0}"
+
+# Qwen4 host model files. These are the same Unsloth shards the llama.cpp
+# profile uses; Strata writes its prepared files beside them.
+MODEL_ROOT="$REPO_ROOT/models"
+MODEL_DIR="$MODEL_ROOT/qwen4"
+MODEL_REPO="unsloth/Qwen4-35B-A3B-GGUF"
+MODEL_FILES=(
+    "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+)
+MODEL_FILE_GB=(24 11)
+MMPROJ_FILE="mmproj-BF16.gguf"
+TRUNK_FILE="trunk40.gguf"
+MTP_DIR="mtp-rt"
+MODEL_ALIAS="${LLM_ALIAS:-qwen4-35b-a3b-ud-q4_k_xl}"
+CONVERSATION_CACHE_MIB="${LLM_CONVERSATION_CACHE_MIB:-16384}"
+
 # 256K with 4-bit values is the largest text-only context that fits this
 # 16 GB GPU / 52 GB RAM host and still decodes well above 25 tokens/s.
 # Use LLM_CONTEXT=128k LLM_KV=int8 for more RAM headroom and better KV quality.
+# Qwen4 overrides this default to 512K/1 below.
 CONTEXT="${LLM_CONTEXT:-256k}"
 CONTEXT_EXPLICIT=0
 [[ -n "${LLM_CONTEXT:-}" ]] && CONTEXT_EXPLICIT=1
 KV="${LLM_KV:-k8v4}"
+KV_EXPLICIT=0
+[[ -n "${LLM_KV:-}" ]] && KV_EXPLICIT=1
 # Pictures: Qwen reads them with the engine's picture reader (mmproj) on the
 # CPU by default. On this 16 GB card the GPU reader reserves ~0.7 GiB of VRAM
 # (plus the encoder's share) from the expert cache; the CPU reader costs about
@@ -109,12 +138,13 @@ VOLUME="${PROJECT}-strata-data"
 SERVICE_DIR="$SERVICE_CONFIG/$UNIT"
 
 models=(IQ3_S IQ3_XXS IQ2_XS Q2_0 IQ1_M \
-    IST-DAS-1.75bpw IST-DAS-2.00bpw IST-DAS-2.25bpw)
+    IST-DAS-1.75bpw IST-DAS-2.00bpw IST-DAS-2.25bpw UD-Q4_K_XL)
 families=(qwen qwen qwen qwen coder \
-    deepseek41 deepseek41 deepseek41)
+    deepseek41 deepseek41 deepseek41 qwen4-35b-a3b)
 # Strata downloads the GGUF shards, writes a prepared pack, and fetches the
 # draft layer. These are observed/estimated free-space needs, with headroom.
-disk_gb=(140 130 120 118 105 239 257 274)
+# The Qwen4 entry is a display figure; its own host-file check below is exact.
+disk_gb=(140 130 120 118 105 239 257 274 64)
 labels=(
     "IQ3_S - Qwen3.8-Flash-Next, best quality (~55 GB model memory, ~140 GB disk)"
     "IQ3_XXS - Qwen3.8-Flash-Next, great quality (~47 GB model memory, ~130 GB disk)"
@@ -124,6 +154,7 @@ labels=(
     "1.75bpw - DeepSeek V4.1 Flash, IST-DAS (smallest, ~239 GB disk, 34 GB RAM)"
     "2.00bpw - DeepSeek V4.1 Flash, IST-DAS (recommended, ~257 GB disk, 40 GB RAM)"
     "2.25bpw - DeepSeek V4.1 Flash, IST-DAS (best quality, ~274 GB disk, 44 GB RAM)"
+    "UD-Q4_K_XL - Qwen4-35B-A3B, 512K/1, MTP, CPU vision, 16 GiB cache (~36 GB GGUF + 25 GB prepared)"
 )
 
 selected=-1
@@ -131,6 +162,7 @@ if [[ -n "${LLM_MODEL:-}" ]]; then
     wanted="$(tr '[:upper:]' '[:lower:]' <<<"$LLM_MODEL")"
     case "$wanted" in
         coder) wanted=iq1_m ;;
+        qwen4|qwen4-35b-a3b|ud-q4_k_xl|qwen4-ud-q4_k_xl) wanted=ud-q4_k_xl ;;
         deepseek|deepseek41|deepseek-v4.1-flash|dsv41) wanted=ist-das-2.00bpw ;;
         1.75bpw|1.75) wanted=ist-das-1.75bpw ;;
         2.00bpw|2.00|2bpw) wanted=ist-das-2.00bpw ;;
@@ -147,22 +179,112 @@ MODEL_SIZE="${models[$selected]}"
 MODEL_FAMILY="${families[$selected]}"
 NEED_GB="${disk_gb[$selected]}"
 IS_DEEPSEEK=0
+IS_QWEN4=0
 [[ "$MODEL_FAMILY" == "deepseek41" ]] && IS_DEEPSEEK=1
-if [[ -z "$VISION" ]]; then
-    if ((IS_DEEPSEEK)); then
-        VISION=off
-    else
-        VISION=cpu
+[[ "$MODEL_FAMILY" == "qwen4-35b-a3b" ]] && IS_QWEN4=1
+
+parse_tokens() {
+    local value="${1,,}" number
+    case "$value" in
+        *k) number="${value%k}" ;;
+        *m) number="${value%m}" ;;
+        *) number="$value" ;;
+    esac
+    [[ "$number" =~ ^[0-9]+$ ]] || die "Invalid token count '$1' (use 524288, 512k or 1m)."
+    case "$value" in
+        *k) number=$((number * 1024)) ;;
+        *m) number=$((number * 1024 * 1024)) ;;
+    esac
+    printf '%s\n' "$number"
+}
+
+if ((IS_QWEN4)); then
+    # Qwen4 defaults: 512K, one slot, int8 KV, MTP on, CPU vision and a 16 GiB
+    # host conversation cache. The cache is applied by the official entrypoint
+    # through `strata launch --set conversation-cache-mib=...`.
+    MODEL_PATH="/models/qwen4"
+    MODEL_MOUNT="$MODEL_DIR:$MODEL_PATH:rw"
+    MODEL_FILE="$(basename "${MODEL_FILES[0]}")"
+    if [[ -z "$VISION" ]]; then VISION=cpu; fi
+    case "$VISION" in
+        cpu|off) ;;
+        *) die "LLM_VISION must be cpu or off for Qwen4; CPU vision is the tested path." ;;
+    esac
+    if ((KV_EXPLICIT == 0)); then
+        KV=int8
     fi
-fi
-# The container entrypoint stores launch settings in one preset per name. Keep
-# one per family so DeepSeek's engine settings (for example --experts) never
-# leak into a Qwen launch, or the other way round.
-PRESET="docker-$MODEL_FAMILY"
-if ((IS_DEEPSEEK)); then
+    case "$KV" in
+        int8) ;;
+        *) die "LLM_KV must be int8 for Qwen4." ;;
+    esac
+    if ((CONTEXT_EXPLICIT == 0)); then
+        CONTEXT=512k
+    fi
+    CONTEXT_TOKENS="$(parse_tokens "$CONTEXT")"
+    ((CONTEXT_TOKENS >= 32768)) || die "LLM_CONTEXT must be at least 32K."
+    ((CONTEXT_TOKENS <= 1048576)) || \
+        die "LLM_CONTEXT must be at most 1M (1048576) for Qwen4."
+    if ((CONTEXT_TOKENS > 262144)); then
+        warn "Qwen4 was trained on 262K; $CONTEXT_TOKENS tokens is an extrapolation and answers may degrade."
+    fi
+    if ((CONTEXT_TOKENS > 524288)); then
+        warn "Contexts above 512K are capacity-only: 1M leaves little host RAM for the 16 GiB conversation cache, so multi-agent runs are much slower."
+    fi
+    CONTEXT="$CONTEXT_TOKENS"
+    [[ -n "$MTP" ]] || MTP=on
+    case "$MTP" in
+        on) DRAFTING=mtp ;;
+        off) DRAFTING=off ;;
+        *) die "LLM_MTP must be on or off." ;;
+    esac
+    if [[ -z "$PARALLEL" || "$PARALLEL" == "auto" || "$PARALLEL" == "0" ]]; then
+        PARALLEL=1
+    elif [[ ! "$PARALLEL" =~ ^[0-9]+$ ]] || ((PARALLEL != 1)); then
+        die "LLM_PARALLEL must remain 1 for Qwen4; the 512K/1 profile is the tested deploy."
+    fi
+    [[ -n "$CONVERSATION_CACHE_MIB" ]] || \
+        die "LLM_CONVERSATION_CACHE_MIB must be a whole number of MiB (0 disables)."
+    case "$CONVERSATION_CACHE_MIB" in
+        *[!0-9]*) die "LLM_CONVERSATION_CACHE_MIB must be a whole number of MiB (0 disables)." ;;
+    esac
+    STRATA_SET_VALUE="conversation-cache-mib=$CONVERSATION_CACHE_MIB"
+    PRESET="qwen4-${CONTEXT_TOKENS}-${PARALLEL}-mtp-${MTP}-vis-${VISION}"
+    [[ -z "$POOL_WORKERS" ]] || warn "LLM_POOL_WORKERS only applies to Qwen3.8/DeepSeek; ignoring it for $MODEL_SIZE."
+    [[ -z "$KV_RESIDENT" ]] || warn "LLM_KV_RESIDENT only applies to Qwen3.8; ignoring it for $MODEL_SIZE."
+    [[ -z "$BATCH_MTP" ]] || warn "LLM_BATCH_MTP only applies to Qwen3.8; ignoring it for $MODEL_SIZE."
+    [[ -z "$PREFILL" ]] || warn "LLM_PREFILL only applies to Qwen3.8; ignoring it for $MODEL_SIZE."
+    [[ "$SPEED" == "auto" ]] || warn "LLM_SPEED only applies to DeepSeek; ignoring it for $MODEL_SIZE."
+    [[ -z "${LLM_RESIDENT_BUDGET_GIB:-}" ]] || warn "LLM_RESIDENT_BUDGET_GIB only applies to Qwen3.8; ignoring it for $MODEL_SIZE."
+
+    MODEL_COMPLETE=1
+    NEED_GB=1
+    for i in "${!MODEL_FILES[@]}"; do
+        if [[ ! -s "$MODEL_DIR/$(basename "${MODEL_FILES[$i]}")" ]]; then
+            MODEL_COMPLETE=0
+            NEED_GB=$((NEED_GB + MODEL_FILE_GB[i]))
+        fi
+    done
+    if [[ "$VISION" == "cpu" && ! -s "$MODEL_DIR/$MMPROJ_FILE" ]]; then
+        MODEL_COMPLETE=0
+        NEED_GB=$((NEED_GB + 1))
+    fi
+    PREPARED=0
+    if [[ -s "$MODEL_DIR/$TRUNK_FILE" ]] && \
+       { [[ "$MTP" == "off" ]] || [[ -s "$MODEL_DIR/$MTP_DIR/dense.bin" ]]; }; then
+        PREPARED=1
+    fi
+    if ((PREPARED == 0)); then
+        NEED_GB=$((NEED_GB + 27))
+    fi
+    if ((MODEL_COMPLETE && PREPARED)); then
+        NEED_GB=1   # the new data volume's pack
+    fi
+    MODEL_INSTALLED=$((MODEL_COMPLETE && PREPARED))
+elif ((IS_DEEPSEEK)); then
     # DeepSeek's engine sizes its own RAM cache; the Qwen resident budget is not
     # one of its settings. `--speed` has no environment hook in the container
     # entrypoint, but it is the engine's `experts` setting (5 or 6).
+    [[ -n "$VISION" ]] || VISION=off
     case "$SPEED" in
         faster) STRATA_SET_VALUE="experts=5" ;;
         full) STRATA_SET_VALUE="experts=6" ;;
@@ -189,15 +311,18 @@ if ((IS_DEEPSEEK)); then
     [[ -z "$BATCH_MTP" ]] || warn "LLM_BATCH_MTP only applies to Qwen; ignoring it for $MODEL_SIZE."
     [[ -z "$KV_RESIDENT" ]] || warn "LLM_KV_RESIDENT only applies to Qwen; ignoring it for $MODEL_SIZE."
     [[ -z "$PREFILL" ]] || warn "LLM_PREFILL only applies to Qwen; ignoring it for $MODEL_SIZE."
+    [[ -z "${LLM_CONVERSATION_CACHE_MIB:-}" ]] || warn "LLM_CONVERSATION_CACHE_MIB only applies to Qwen4; ignoring it for $MODEL_SIZE."
 else
     # Measured on this profile: 4 workers keeps long-context PP/TG at the
     # default level while using about half the CPU. auto/0 restores the
     # engine's own pool (one worker per logical CPU).
+    [[ -n "$VISION" ]] || VISION=cpu
     case "$POOL_WORKERS" in
         "") POOL_WORKERS=4 ;;
         auto|0) POOL_WORKERS="" ;;
     esac
     [[ "$SPEED" == "auto" ]] || warn "LLM_SPEED only applies to DeepSeek models; ignoring it for $MODEL_SIZE."
+    [[ -z "${LLM_CONVERSATION_CACHE_MIB:-}" ]] || warn "LLM_CONVERSATION_CACHE_MIB only applies to Qwen4; ignoring it for $MODEL_SIZE."
     # MTP is the Qwen draft layer. The container entrypoint has no MTP
     # environment hook, so pass its path explicitly; off removes it.
     [[ -n "$MTP" ]] || MTP=on
@@ -235,7 +360,7 @@ esac
 # Two 256K slots do not fit this 16 GB card: the second session costs about
 # 3 GiB of VRAM and shrinks the expert cache from ~3,100 to ~700 slots, which
 # roughly doubles prompt time. The tuned two-request profile is 128K per slot.
-if ((!IS_DEEPSEEK && PARALLEL > 1)); then
+if ((!IS_DEEPSEEK && !IS_QWEN4 && PARALLEL > 1)); then
     if ((!CONTEXT_EXPLICIT)); then
         CONTEXT=128k
         ((SELECT_ONLY)) || log "Qwen parallel $PARALLEL: using 128K per slot (the tuned two-request profile)."
@@ -260,30 +385,36 @@ driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/nul
 driver_major="${driver%%.*}"
 [[ "$driver_major" =~ ^[0-9]+$ ]] || die "Unrecognized NVIDIA driver version: $driver"
 if ((driver_major >= 580)); then
-    IMAGE="ghcr.io/niko1221/strata:0.2.13-cuda13"
+    IMAGE="ghcr.io/niko1221/strata:0.2.27-cuda13"
 elif ((driver_major >= 575)); then
-    # 0.2.13 is published for CUDA 12 as well.
-    IMAGE="ghcr.io/niko1221/strata:0.2.13-cuda12"
+    # 0.2.27 is published for CUDA 12 as well.
+    IMAGE="ghcr.io/niko1221/strata:0.2.27-cuda12"
 else
     die "NVIDIA driver $driver is too old for Strata. Driver 575 or newer is required."
 fi
 
 ram_gb="$(awk '/MemTotal/ { printf "%d", $2 / 1048576 }' /proc/meminfo)"
-free_gb="$(df -Pk "$HOME" | awk 'NR == 2 { printf "%d", $4 / 1048576 }')"
+if ((IS_QWEN4)); then
+    free_gb="$(df -Pk "$REPO_ROOT" | awk 'NR == 2 { printf "%d", $4 / 1048576 }')"
+else
+    free_gb="$(df -Pk "$HOME" | awk 'NR == 2 { printf "%d", $4 / 1048576 }')"
+fi
 
-# The large download only happens once. A volume that already holds this
-# model's GGUF shards in Strata's layout must not need the free space again.
-MODEL_INSTALLED=0
-volume_path="$(docker volume inspect -f '{{.Mountpoint}}' "$VOLUME" 2>/dev/null || true)"
-if [[ -n "$volume_path" ]]; then
-    if ((IS_DEEPSEEK)); then
-        deepseek_dir="$volume_path/Strata-data/models/deepseek-v4.1-flash-$MODEL_SIZE"
-        if [[ -d "$deepseek_dir" ]] && \
-           find "$deepseek_dir" -maxdepth 2 -name '*.gguf' -print -quit 2>/dev/null | grep -q .; then
+if ((!IS_QWEN4)); then
+    # The large download only happens once. A volume that already holds this
+    # model's GGUF shards in Strata's layout must not need the free space again.
+    MODEL_INSTALLED=0
+    volume_path="$(docker volume inspect -f '{{.Mountpoint}}' "$VOLUME" 2>/dev/null || true)"
+    if [[ -n "$volume_path" ]]; then
+        if ((IS_DEEPSEEK)); then
+            deepseek_dir="$volume_path/Strata-data/models/deepseek-v4.1-flash-$MODEL_SIZE"
+            if [[ -d "$deepseek_dir" ]] && \
+               find "$deepseek_dir" -maxdepth 2 -name '*.gguf' -print -quit 2>/dev/null | grep -q .; then
+                MODEL_INSTALLED=1
+            fi
+        elif find "$volume_path/Strata-data/models" -maxdepth 4 -name '*.gguf' -print -quit 2>/dev/null | grep -q .; then
             MODEL_INSTALLED=1
         fi
-    elif find "$volume_path/Strata-data/models" -maxdepth 4 -name '*.gguf' -print -quit 2>/dev/null | grep -q .; then
-        MODEL_INSTALLED=1
     fi
 fi
 
@@ -297,6 +428,36 @@ pictures_words() {
 }
 
 if ((DRY_RUN)); then
+    if ((IS_QWEN4)); then
+        cat <<EOF
+Hardware:    $HARDWARE
+Engine:      $ENGINE
+Model:       $MODEL_FAMILY / $MODEL_SIZE
+Alias:       $MODEL_ALIAS
+Context:     $CONTEXT tokens, $PARALLEL slot, $KV KV
+Drafting:    $MTP
+Vision:      $VISION
+Cache:       $CONVERSATION_CACHE_MIB MiB conversation cache
+Image:       $IMAGE
+Service:     $UNIT
+Container:   $CONTAINER
+API:         http://$BIND_ADDR:$HOST_PORT/v1
+Model dir:   $MODEL_DIR
+Data volume: $VOLUME
+Config:      $SERVICE_DIR
+RAM:         ${ram_gb} GB
+Free disk:   ${free_gb} GB$(
+    if ((MODEL_COMPLETE && PREPARED)); then
+        printf ' (model and prepared files already present)'
+    elif ((MODEL_COMPLETE)); then
+        printf ' (prepared files missing; want at least %s GB)' "$NEED_GB"
+    else
+        printf ' (want at least %s GB for the download and preparation)' "$NEED_GB"
+    fi
+)
+EOF
+        exit 0
+    fi
     SPEED_LINE=""
     ((IS_DEEPSEEK)) && SPEED_LINE="Speed:       $SPEED (experts per word)"$'\n'
     if ((IS_DEEPSEEK)); then
@@ -345,12 +506,53 @@ fi
 ensure_api_key
 API_KEY="$(cat "$API_KEY_FILE")"
 
-TEMPLATE_VERSION=11
+# Qwen4-only signature fields stay empty for Qwen3.8/DeepSeek so their
+# generated configuration is unchanged apart from the template version.
+SIG_MODEL_DIR=""
+SIG_MODEL_PATH=""
+SIG_MODEL_FILES=""
+SIG_MODEL_ALIAS=""
+SIG_CACHE=""
+SIG_DRAFTING=""
+if ((IS_QWEN4)); then
+    SIG_MODEL_DIR="$MODEL_DIR"
+    SIG_MODEL_PATH="$MODEL_PATH"
+    SIG_MODEL_FILES="${MODEL_FILES[*]}"
+    SIG_MODEL_ALIAS="$MODEL_ALIAS"
+    SIG_CACHE="$CONVERSATION_CACHE_MIB"
+    SIG_DRAFTING="$DRAFTING"
+fi
+TEMPLATE_VERSION=12
 CONFIG_SIG="$(config_signature "$TEMPLATE_VERSION" "$IMAGE" "$MODEL_FAMILY" "$MODEL_SIZE" \
-    "$CONTEXT" "$KV" "$VISION" "$SPEED" "$STRATA_SET_VALUE" "$PARALLEL" "$MTP" "$PRESET" "$BIND_ADDR" "$HOST_PORT" "$GPU_IDS" "$API_KEY")"
+    "$CONTEXT" "$KV" "$VISION" "$SPEED" "$STRATA_SET_VALUE" "$PARALLEL" "$MTP" "$PRESET" \
+    "$BIND_ADDR" "$HOST_PORT" "$GPU_IDS" "$API_KEY" \
+    "$SIG_MODEL_DIR" "$SIG_MODEL_PATH" "$SIG_MODEL_FILES" "$SIG_MODEL_ALIAS" "$SIG_CACHE" "$SIG_DRAFTING")"
 HEALTH_URL="http://127.0.0.1:${HOST_PORT}/health"
+HEALTH_PATTERN='"loaded":[[:space:]]*true'
 
 print_summary() {
+    if ((IS_QWEN4)); then
+        cat <<EOF
+
+Strata Qwen4 service: $UNIT
+Model:       $MODEL_FAMILY / $MODEL_SIZE
+Alias:       $MODEL_ALIAS
+Context:     $CONTEXT tokens, $PARALLEL slot
+KV cache:    $KV
+Drafting:    $MTP
+Vision:      $VISION (strata-vision on the CPU)
+Cache:       $CONVERSATION_CACHE_MIB MiB conversation cache
+API:         http://$BIND_ADDR:$HOST_PORT/v1
+Logs:        journalctl --user -u $UNIT -f
+Container:   docker logs -f $CONTAINER
+Model dir:   $MODEL_DIR
+Data volume: $VOLUME
+EOF
+        if ((FIRST_INSTALL)); then
+            printf 'First start prepares the trunk/MTP runtime and pack; watch the container log.\n'
+        fi
+        return
+    fi
     SPEED_LINE=""
     ((IS_DEEPSEEK)) && SPEED_LINE="Speed:       $SPEED (experts per word)"$'\n'
     if ((IS_DEEPSEEK)); then
@@ -395,7 +597,7 @@ if [[ "${LLM_FORCE_REINSTALL:-0}" != "1" ]] && \
    [[ "$(stored_config_signature "$SERVICE_DIR/.env")" == "$CONFIG_SIG" ]] && \
    systemctl --user is-active --quiet "$UNIT"; then
     FIRST_INSTALL=0
-    if http_matches "$HEALTH_URL" '"loaded":[[:space:]]*true'; then
+    if http_matches "$HEALTH_URL" "$HEALTH_PATTERN"; then
         log "Already running with the requested configuration; nothing to do."
     else
         log "Already running with the requested configuration; the model is still starting."
@@ -407,7 +609,7 @@ if [[ "${LLM_FORCE_REINSTALL:-0}" != "1" ]] && \
     exit 0
 fi
 
-if ((!IS_DEEPSEEK && selected == 0 && ram_gb < 60)); then
+if ((!IS_DEEPSEEK && !IS_QWEN4 && selected == 0 && ram_gb < 60)); then
     warn "Strata estimates about 54.8 GB for IQ3_S plus about 10 GB for the system."
     warn "This host has ${ram_gb} GB RAM. IQ3_S may use low-RAM/SSD mode, which is much slower."
 fi
@@ -421,6 +623,10 @@ if ((IS_DEEPSEEK)); then
         warn "DeepSeek $MODEL_SIZE was measured with at least ${deepseek_min_ram} GB of RAM."
         warn "This host has ${ram_gb} GB. It may read most experts from the SSD and answer slowly."
     fi
+fi
+if ((IS_QWEN4 && ram_gb < 40)); then
+    warn "Qwen4 512K/1 with the 16 GiB cache was measured with 34-36 GB of RAM."
+    warn "This host has ${ram_gb} GB. It may evict the conversation cache and answer slowly."
 fi
 if ((MODEL_INSTALLED == 0 && free_gb < NEED_GB)); then
     die "Not enough free disk for the $MODEL_SIZE download: ${free_gb} GB free, ${NEED_GB} GB required."
@@ -448,21 +654,59 @@ gpu_smoke_test "$IMAGE" "$GPU_IDS" || die "GPU smoke test failed. Run ./up.sh to
 
 FIRST_INSTALL=$((1 - MODEL_INSTALLED))
 
-log "Checking the model plan with Strata (nothing is downloaded by --plan)."
-plan_cmd=(docker run --rm --runtime=nvidia
-    -e NVIDIA_VISIBLE_DEVICES="$GPU_IDS"
-    -e NVIDIA_DRIVER_CAPABILITIES=compute,utility
-    -v "$VOLUME:/data")
-plan_cmd+=("$IMAGE" strata launch --plan --family "$MODEL_FAMILY" --model "$MODEL_SIZE"
-    --context "$CONTEXT" --vision "$VISION" --tune skip --kv "$KV" --parallel "$PARALLEL")
-if [[ -n "$STRATA_SET_VALUE" ]]; then
-    for kv in $STRATA_SET_VALUE; do
-        plan_cmd+=(--set "$kv")
+if ((IS_QWEN4)); then
+    download_hf() {
+        local repo="$1" file="$2" dest="$3"
+        local url="https://huggingface.co/$repo/resolve/main/$file"
+        local remote_size local_size
+        local -a args
+        mkdir -p "$(dirname "$dest")"
+        remote_size="$(curl -fsIL --retry 3 --retry-all-errors "$url" 2>/dev/null |
+            tr -d '\r' | awk 'tolower($1) == "content-length:" { size = $2 } END { print size }')"
+        if [[ -s "$dest" ]]; then
+            [[ "$(head -c 4 "$dest")" == "GGUF" ]] || die "Existing file is not a valid GGUF: $dest"
+            if [[ -n "$remote_size" ]]; then
+                local_size="$(stat -c %s "$dest")"
+                [[ "$local_size" == "$remote_size" ]] || \
+                    die "Existing file is incomplete ($local_size of $remote_size bytes). Remove it and retry: $dest"
+            fi
+            return 0
+        fi
+        log "Downloading $file"
+        args=(-fL --retry 5 --retry-delay 3 --retry-all-errors -o "$dest.part")
+        [[ -s "$dest.part" ]] && args+=(-C -)
+        curl "${args[@]}" "$url"
+        [[ "$(head -c 4 "$dest.part")" == "GGUF" ]] || die "Downloaded file is not a valid GGUF: $dest.part"
+        if [[ -n "$remote_size" ]]; then
+            local_size="$(stat -c %s "$dest.part")"
+            [[ "$local_size" == "$remote_size" ]] || die "Download is incomplete ($local_size of $remote_size bytes): $dest.part"
+        fi
+        mv "$dest.part" "$dest"
+    }
+
+    for file in "${MODEL_FILES[@]}"; do
+        download_hf "$MODEL_REPO" "$file" "$MODEL_DIR/$(basename "$file")"
     done
-fi
-if ! "${plan_cmd[@]}"; then
-    warn "Strata's plan reports that $MODEL_SIZE does not fit this host comfortably."
-    warn "Continuing as requested; Strata may use its low-RAM/SSD mode, which is much slower."
+    if [[ "$VISION" == "cpu" ]]; then
+        download_hf "$MODEL_REPO" "$MMPROJ_FILE" "$MODEL_DIR/$MMPROJ_FILE"
+    fi
+else
+    log "Checking the model plan with Strata (nothing is downloaded by --plan)."
+    plan_cmd=(docker run --rm --runtime=nvidia
+        -e NVIDIA_VISIBLE_DEVICES="$GPU_IDS"
+        -e NVIDIA_DRIVER_CAPABILITIES=compute,utility
+        -v "$VOLUME:/data")
+    plan_cmd+=("$IMAGE" strata launch --plan --family "$MODEL_FAMILY" --model "$MODEL_SIZE"
+        --context "$CONTEXT" --vision "$VISION" --tune skip --kv "$KV" --parallel "$PARALLEL")
+    if [[ -n "$STRATA_SET_VALUE" ]]; then
+        for kv in $STRATA_SET_VALUE; do
+            plan_cmd+=(--set "$kv")
+        done
+    fi
+    if ! "${plan_cmd[@]}"; then
+        warn "Strata's plan reports that $MODEL_SIZE does not fit this host comfortably."
+        warn "Continuing as requested; Strata may use its low-RAM/SSD mode, which is much slower."
+    fi
 fi
 
 mkdir -p "$SERVICE_DIR"
@@ -490,20 +734,53 @@ PROJECT=$PROJECT
 CONTAINER=$CONTAINER
 API_KEY=$API_KEY
 EOF
+if ((IS_QWEN4)); then
+    cat >> "$SERVICE_DIR/.env" <<EOF
+MODEL_DIR=$MODEL_DIR
+MODEL_MOUNT=$MODEL_MOUNT
+MODEL_PATH=$MODEL_PATH
+MODEL_FILE=$MODEL_FILE
+MODEL_ALIAS=$MODEL_ALIAS
+DRAFTING=$DRAFTING
+CONVERSATION_CACHE_MIB=$CONVERSATION_CACHE_MIB
+EOF
+fi
 chmod 600 "$SERVICE_DIR/.env"
 
-cat > "$SERVICE_DIR/compose.yml" <<'EOF'
+# The Compose file stays a quoted heredoc so Docker Compose expands ${...}
+# from .env. Qwen4-only lines are emitted as separate chunks; Qwen3.8 and
+# DeepSeek get exactly the same Compose file as before.
+{
+    cat <<'EOF'
 services:
   model:
     image: ${IMAGE}
     container_name: ${CONTAINER}
     restart: unless-stopped
     runtime: nvidia
+EOF
+    if ((IS_QWEN4)); then
+        cat <<'EOF'
+    init: true
+EOF
+    fi
+    cat <<'EOF'
     environment:
       NVIDIA_VISIBLE_DEVICES: ${GPU_IDS}
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       FAMILY: ${MODEL_FAMILY}
       MODEL: ${MODEL_SIZE}
+EOF
+    if ((IS_QWEN4)); then
+        cat <<'EOF'
+      MODEL_PATH: ${MODEL_PATH}
+      MODEL_FILE: ${MODEL_FILE}
+      MODEL_ALIAS: ${MODEL_ALIAS}
+      DRAFTING: ${DRAFTING}
+      HOME: /data/home
+EOF
+    fi
+    cat <<'EOF'
       CONTEXT: ${CONTEXT}
       KV: ${KV}
       PRESET: ${PRESET}
@@ -516,6 +793,13 @@ services:
     ports:
       - "${BIND_ADDR}:${HOST_PORT}:8080"
     volumes:
+EOF
+    if ((IS_QWEN4)); then
+        cat <<'EOF'
+      - ${MODEL_MOUNT}
+EOF
+    fi
+    cat <<'EOF'
       - strata-data:/data
     networks:
       llm-net:
@@ -547,6 +831,7 @@ networks:
   llm-net:
     external: true
 EOF
+} > "$SERVICE_DIR/compose.yml"
 
 chmod 644 "$SERVICE_DIR/compose.yml"
 
@@ -567,8 +852,22 @@ if ! wait_container_running "$CONTAINER" 120; then
 fi
 
 health_url="http://127.0.0.1:${HOST_PORT}/health"
-if ((FIRST_INSTALL)); then
-    if wait_http_running "$health_url" 120 "$CONTAINER" "Strata first start" '"loaded":[[:space:]]*true'; then
+if ((IS_QWEN4)); then
+    if wait_http_running "$health_url" "${LLM_HEALTH_TIMEOUT:-1800}" "$CONTAINER" "Strata Qwen4" "$HEALTH_PATTERN"; then
+        :
+    else
+        rc=$?
+        if ((rc == 2 || rc == 3)); then
+            rollback_compose_service "$UNIT" "$SERVICE_DIR" "$PROJECT" "$CONTAINER"
+            if ((rc == 2)); then
+                die "Strata Qwen4 exited before becoming healthy."
+            fi
+            die "Strata Qwen4 restarted before becoming healthy. Check the container log for the reason."
+        fi
+        warn "Strata Qwen4 is still preparing the model; the API will appear when that finishes."
+    fi
+elif ((FIRST_INSTALL)); then
+    if wait_http_running "$health_url" 120 "$CONTAINER" "Strata first start" "$HEALTH_PATTERN"; then
         :
     else
         rc=$?
@@ -582,7 +881,7 @@ if ((FIRST_INSTALL)); then
         warn "Strata is still downloading/preparing the model; the API will appear when that finishes."
     fi
 else
-    if wait_http_running "$health_url" "${LLM_HEALTH_TIMEOUT:-1800}" "$CONTAINER" "Strata" '"loaded":[[:space:]]*true'; then
+    if wait_http_running "$health_url" "${LLM_HEALTH_TIMEOUT:-1800}" "$CONTAINER" "Strata" "$HEALTH_PATTERN"; then
         :
     else
         rc=$?
