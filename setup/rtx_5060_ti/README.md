@@ -12,11 +12,11 @@ Setup for a 16 GB RTX 5060 Ti. `hardware.conf` matches GPUs named `RTX 5060 Ti` 
 - `LLM_RESIDENT_BUDGET_GIB=41`
 - `LLM_POOL_WORKERS=4` (measured power/speed knee; `auto` or `0` restores the engine default)
 - DeepSeek: `LLM_PARALLEL=3`, `LLM_POOL_WORKERS=8` (CPU expert threads)
-- Strata Qwen4-35B-A3B: UD-Q4_K_XL, 512K context, one slot, int8 KV, MTP on, CPU vision, 16 GiB conversation cache (12 GiB fallback; 1M is capacity-only)
+- Strata Qwen4-35B-A3B: UD-Q4_K_XL, 512K context, one slot, int8 KV, MTP on, CPU vision, `xhigh` reasoning effort, 16 GiB conversation cache (12 GiB fallback; 1M is capacity-only)
 - Project Maya (GLM-5.3-Flash): Maya-XS, 32K context, one request, int8 KV; text only
 - llama.cpp Qwen4-35B-A3B: UD-Q4_K_XL, 640K context, five slots, Q8 KV, text only (vision/video needs SGLang)
 
-These are the settings the installer uses; override them with the `LLM_*` environment variables. The Strata menu also offers Qwen4-35B-A3B (`LLM_MODEL=qwen4`, `qwen4-35b-a3b`, `ud-q4_k_xl` or `qwen4-ud-q4_k_xl`), which uses `models/qwen4`, enforces one parallel slot, and takes `LLM_CONVERSATION_CACHE_MIB` (default 16384). It also offers DeepSeek-V4.1-Flash 1017 (`LLM_MODEL=IST-DAS-1.75bpw`, `IST-DAS-2.00bpw` or `IST-DAS-2.25bpw`), which uses its own engine, ignores `LLM_RESIDENT_BUDGET_GIB`, and takes `LLM_SPEED=auto|faster|full` (the default `auto` is 5 experts per word on this 16 GB card).
+These are the settings the installer uses; override them with the `LLM_*` environment variables. The Strata menu also offers Qwen4-35B-A3B (`LLM_MODEL=qwen4`, `qwen4-35b-a3b`, `ud-q4_k_xl` or `qwen4-ud-q4_k_xl`), which uses `models/qwen4`, enforces one parallel slot, and takes `LLM_CONVERSATION_CACHE_MIB` (default 16384) and `LLM_EFFORT` (default `xhigh`). It also offers DeepSeek-V4.1-Flash 1017 (`LLM_MODEL=IST-DAS-1.75bpw`, `IST-DAS-2.00bpw` or `IST-DAS-2.25bpw`), which uses its own engine, ignores `LLM_RESIDENT_BUDGET_GIB`, and takes `LLM_SPEED=auto|faster|full` (the default `auto` is 5 experts per word on this 16 GB card).
 
 ## Reference measurements
 
@@ -191,7 +191,7 @@ SGLang cannot offload Qwen4's vision tower to the CPU in this image. Encoder dis
 
 Strata 0.2.27 (2026-12-04) is published as `ghcr.io/niko1221/strata:0.2.27-cuda13`; it keeps the `strata-q4-lite 0.1.74` engine and adds the Qwen4 GGUF MTP setup and CPU vision fixes. It runs the same Unsloth UD-Q4_K_XL file as the llama.cpp profile. Qwen4 is a model option in the single Strata engine (`LLM_MODEL=qwen4`), not a separate installer.
 
-**Standard deploy:** **512K context, one slot, int8 KV, MTP on, CPU vision, and a 16 GiB host conversation cache.** `LLM_CONVERSATION_CACHE_MIB=12288` is the lower-RAM fallback and `0` disables the cache. `LLM_PARALLEL` must remain 1 for Qwen4; the earlier 2×256K/2 direct-config profile is no longer selectable.
+**Standard deploy:** **512K context, one slot, int8 KV, MTP on, CPU vision, `xhigh` reasoning effort, and a 16 GiB host conversation cache.** `LLM_EFFORT=xhigh` is written into the saved launcher preset; `LLM_CONVERSATION_CACHE_MIB=12288` is the lower-RAM fallback and `0` disables the cache. `LLM_PARALLEL` must remain 1 for Qwen4; the earlier 2×256K/2 direct-config profile is no longer selectable.
 
 The stock 0.2.27 measurement below used that earlier **2 slots × 256K = 512K total** direct-config profile, int8 KV, **MTP on**, **vision CPU**, `TUNE=skip`. Strata prepared the 24.1 GB `trunk40.gguf` beside the shards, a 0.78 GB pack, and an 882 MB `mtp-rt`. The engine command was:
 
@@ -223,7 +223,7 @@ Memory: about **15.2 of 16.3 GB VRAM**, **34–36 GB RAM**, 4,186 of 10,240 expe
 
 Earlier 0.2.26 runs for reference: 640K/1 slot without MTP measured **1,332/58 at 1K, 2,166/82 at 32K, 1,389/64 on 630K tokens**; 128K/5 slots without MTP measured 882/71 at 1K and 2,186/77 at 32K.
 
-`LLM_ENGINE=strata LLM_MODEL=qwen4 ./up.sh` installs the standard profile as `llm-server-<hardware>-strata.service`. It defaults to `LLM_CONTEXT=512k` (524288), `LLM_PARALLEL=1`, `LLM_KV=int8`, `LLM_MTP=on`, `LLM_VISION=cpu`, `LLM_CONVERSATION_CACHE_MIB=16384`, the official 0.2.27 image, a writable bind mount of `models/qwen4`, and the `llm-server-<hardware>-strata-strata-data` volume. The preset is `qwen4-524288-1-mtp-on-vis-cpu`; the cache is passed to the official entrypoint as `STRATA_SET="conversation-cache-mib=16384"`. `LLM_CONTEXT` can go up to 1M (1048576); above 262K the installer warns that the model was trained on 262K, and above 512K it warns that 1M is capacity-only. `LLM_VISION=off` disables pictures; `LLM_KV` must be `int8`. The first start prepares the trunk/MTP runtime and pack (up to 1800 s); later starts re-validate the shards and load the prepared preset.
+`LLM_ENGINE=strata LLM_MODEL=qwen4 ./up.sh` installs the standard profile as `llm-server-<hardware>-strata.service`. It defaults to `LLM_CONTEXT=512k` (524288), `LLM_PARALLEL=1`, `LLM_KV=int8`, `LLM_MTP=on`, `LLM_VISION=cpu`, `LLM_EFFORT=xhigh`, `LLM_CONVERSATION_CACHE_MIB=16384`, the official 0.2.27 image, a writable bind mount of `models/qwen4`, and the `llm-server-<hardware>-strata-strata-data` volume. The preset is `qwen4-524288-1-mtp-on-vis-cpu`; the cache is passed to the official entrypoint as `STRATA_SET="conversation-cache-mib=16384"`. `LLM_CONTEXT` can go up to 1M (1048576); above 262K the installer warns that the model was trained on 262K, and above 512K it warns that 1M is capacity-only. `LLM_VISION=off` disables pictures; `LLM_KV` must be `int8`. The first start prepares the trunk/MTP runtime and pack (up to 1800 s); later starts re-validate the shards and load the prepared preset.
 
 Stock 0.2.27 is **picture-only** (`input_modalities: ["text","image"]`); a `video_url` part is accepted and ignored. The PR #1609 local video build was tested and removed after its CPU video encoder proved too slow for long clips. Use SGLang for video until Strata ships official support.
 
@@ -240,7 +240,7 @@ Stock 0.2.27 is **picture-only** (`input_modalities: ["text","image"]`); a `vide
 
 The 16 GiB 512K profile holds all three 384K prefixes and the 515K prefix, cutting the final round from 587.8/590.1 s to **354.1 s**. The 12 GiB cache fixes 384K but still misses one at 515K; 9 GiB misses at both. The 1M/16 GiB profile is memory-bound: the 1M K/V leaves too little RAM for the cache, so only one agent hits at 576K/864K/1.04M. The model's trained context is 262K, so 1M answers may degrade.
 
-**Recommendation:** 512K/1 with the explicit 16 GiB conversation cache is the best multi-agent profile; 12 GiB is the lower-RAM fallback and 1M/16 GiB is capacity-only. These numbers were measured on the direct-config 512K/1 profile; the consolidated installer serves the same context and cache through the official entrypoint. The launcher warns that 512K is an extrapolation; the engine command itself has no rope flag.
+**Recommendation:** 512K/1 with the explicit 16 GiB conversation cache is the best multi-agent profile; 12 GiB is the lower-RAM fallback and 1M/16 GiB is capacity-only. These numbers were measured on the direct-config 512K/1 profile at **effort `high`**; the consolidated installer serves the same context and cache through the official entrypoint at the standard **`xhigh`** effort, so expect longer thinking. Set `LLM_EFFORT=high` to reproduce the table. The launcher warns that 512K is an extrapolation; the engine command itself has no rope flag.
 
 ### Qwen4 / llama.cpp
 

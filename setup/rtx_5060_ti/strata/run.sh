@@ -131,6 +131,14 @@ case "$SPEED" in
     auto|faster|full) ;;
     *) die "LLM_SPEED must be auto, faster or full." ;;
 esac
+# Qwen4 reasoning effort. The launcher's default is high; the standard profile
+# here uses xhigh. It is a launcher/preset setting, not an engine flag, and a
+# request's own reasoning_effort still wins.
+EFFORT="${LLM_EFFORT:-}"
+case "$EFFORT" in
+    ""|off|low|high|xhigh) ;;
+    *) die "LLM_EFFORT must be off, low, high or xhigh." ;;
+esac
 UNIT="llm-server-${HARDWARE}-${ENGINE}.service"
 PROJECT="$(printf '%s' "llm-server-${HARDWARE}-${ENGINE}" | tr '[:upper:]_' '[:lower:]-')"
 CONTAINER="${PROJECT}-model"
@@ -154,7 +162,7 @@ labels=(
     "1.75bpw - DeepSeek V4.1 Flash, IST-DAS (smallest, ~239 GB disk, 34 GB RAM)"
     "2.00bpw - DeepSeek V4.1 Flash, IST-DAS (recommended, ~257 GB disk, 40 GB RAM)"
     "2.25bpw - DeepSeek V4.1 Flash, IST-DAS (best quality, ~274 GB disk, 44 GB RAM)"
-    "UD-Q4_K_XL - Qwen4-35B-A3B, 512K/1, MTP, CPU vision, 16 GiB cache (~36 GB GGUF + 25 GB prepared)"
+    "UD-Q4_K_XL - Qwen4-35B-A3B, 512K/1, xhigh effort, MTP, CPU vision, 16 GiB cache (~36 GB GGUF + 25 GB prepared)"
 )
 
 selected=-1
@@ -248,6 +256,7 @@ if ((IS_QWEN4)); then
         *[!0-9]*) die "LLM_CONVERSATION_CACHE_MIB must be a whole number of MiB (0 disables)." ;;
     esac
     STRATA_SET_VALUE="conversation-cache-mib=$CONVERSATION_CACHE_MIB"
+    [[ -n "$EFFORT" ]] || EFFORT=xhigh
     PRESET="qwen4-${CONTEXT_TOKENS}-${PARALLEL}-mtp-${MTP}-vis-${VISION}"
     [[ -z "$POOL_WORKERS" ]] || warn "LLM_POOL_WORKERS only applies to Qwen3.8/DeepSeek; ignoring it for $MODEL_SIZE."
     [[ -z "$KV_RESIDENT" ]] || warn "LLM_KV_RESIDENT only applies to Qwen3.8; ignoring it for $MODEL_SIZE."
@@ -312,6 +321,7 @@ elif ((IS_DEEPSEEK)); then
     [[ -z "$KV_RESIDENT" ]] || warn "LLM_KV_RESIDENT only applies to Qwen; ignoring it for $MODEL_SIZE."
     [[ -z "$PREFILL" ]] || warn "LLM_PREFILL only applies to Qwen; ignoring it for $MODEL_SIZE."
     [[ -z "${LLM_CONVERSATION_CACHE_MIB:-}" ]] || warn "LLM_CONVERSATION_CACHE_MIB only applies to Qwen4; ignoring it for $MODEL_SIZE."
+    [[ -z "${LLM_EFFORT:-}" ]] || warn "LLM_EFFORT only applies to Qwen4; ignoring it for $MODEL_SIZE."
 else
     # Measured on this profile: 4 workers keeps long-context PP/TG at the
     # default level while using about half the CPU. auto/0 restores the
@@ -323,6 +333,7 @@ else
     esac
     [[ "$SPEED" == "auto" ]] || warn "LLM_SPEED only applies to DeepSeek models; ignoring it for $MODEL_SIZE."
     [[ -z "${LLM_CONVERSATION_CACHE_MIB:-}" ]] || warn "LLM_CONVERSATION_CACHE_MIB only applies to Qwen4; ignoring it for $MODEL_SIZE."
+    [[ -z "${LLM_EFFORT:-}" ]] || warn "LLM_EFFORT only applies to Qwen4; ignoring it for $MODEL_SIZE."
     # MTP is the Qwen draft layer. The container entrypoint has no MTP
     # environment hook, so pass its path explicitly; off removes it.
     [[ -n "$MTP" ]] || MTP=on
@@ -436,6 +447,7 @@ Model:       $MODEL_FAMILY / $MODEL_SIZE
 Alias:       $MODEL_ALIAS
 Context:     $CONTEXT tokens, $PARALLEL slot, $KV KV
 Drafting:    $MTP
+Effort:      $EFFORT
 Vision:      $VISION
 Cache:       $CONVERSATION_CACHE_MIB MiB conversation cache
 Image:       $IMAGE
@@ -522,13 +534,55 @@ if ((IS_QWEN4)); then
     SIG_CACHE="$CONVERSATION_CACHE_MIB"
     SIG_DRAFTING="$DRAFTING"
 fi
-TEMPLATE_VERSION=12
+TEMPLATE_VERSION=13
 CONFIG_SIG="$(config_signature "$TEMPLATE_VERSION" "$IMAGE" "$MODEL_FAMILY" "$MODEL_SIZE" \
     "$CONTEXT" "$KV" "$VISION" "$SPEED" "$STRATA_SET_VALUE" "$PARALLEL" "$MTP" "$PRESET" \
-    "$BIND_ADDR" "$HOST_PORT" "$GPU_IDS" "$API_KEY" \
+    "$BIND_ADDR" "$HOST_PORT" "$GPU_IDS" "$API_KEY" "$EFFORT" \
     "$SIG_MODEL_DIR" "$SIG_MODEL_PATH" "$SIG_MODEL_FILES" "$SIG_MODEL_ALIAS" "$SIG_CACHE" "$SIG_DRAFTING")"
 HEALTH_URL="http://127.0.0.1:${HOST_PORT}/health"
 HEALTH_PATTERN='"loaded":[[:space:]]*true'
+
+# Qwen4 effort lives in the launcher's saved preset, not in an engine flag.
+# The official entrypoint reads the preset at start and preserves fields it
+# was not asked to change, so patching it before a start applies the effort.
+qwen4_preset_file() {
+    local volume_path
+    volume_path="$(docker volume inspect -f '{{.Mountpoint}}' "$VOLUME" 2>/dev/null || true)"
+    [[ -n "$volume_path" ]] || return 1
+    printf '%s\n' "$volume_path/config/strata/launch-presets/$PRESET.json"
+}
+
+set_qwen4_preset_effort() {
+    local preset_file
+    preset_file="$(qwen4_preset_file)" || return 1
+    [[ -f "$preset_file" ]] || return 1
+    python3 - "$preset_file" "$EFFORT" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+config = json.loads(path.read_text(encoding="utf-8"))
+config["effort"] = sys.argv[2]
+path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+PY
+}
+
+qwen4_effort_applied() {
+    local volume_path launch_file
+    volume_path="$(docker volume inspect -f '{{.Mountpoint}}' "$VOLUME" 2>/dev/null || true)"
+    [[ -n "$volume_path" ]] || return 1
+    launch_file="$volume_path/state/strata/launch/$PRESET.json"
+    [[ -f "$launch_file" ]] || return 1
+    python3 - "$launch_file" "$EFFORT" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+raise SystemExit(0 if config.get("effort") == sys.argv[2] else 1)
+PY
+}
 
 print_summary() {
     if ((IS_QWEN4)); then
@@ -540,6 +594,7 @@ Alias:       $MODEL_ALIAS
 Context:     $CONTEXT tokens, $PARALLEL slot
 KV cache:    $KV
 Drafting:    $MTP
+Effort:      $EFFORT
 Vision:      $VISION (strata-vision on the CPU)
 Cache:       $CONVERSATION_CACHE_MIB MiB conversation cache
 API:         http://$BIND_ADDR:$HOST_PORT/v1
@@ -742,6 +797,7 @@ MODEL_PATH=$MODEL_PATH
 MODEL_FILE=$MODEL_FILE
 MODEL_ALIAS=$MODEL_ALIAS
 DRAFTING=$DRAFTING
+EFFORT=$EFFORT
 CONVERSATION_CACHE_MIB=$CONVERSATION_CACHE_MIB
 EOF
 fi
@@ -841,6 +897,18 @@ install_compose_unit \
     "Strata $MODEL_SIZE for $HARDWARE (rootless)" \
     "$SERVICE_DIR" "$PROJECT" 1800 180
 
+# On a reinstall the preset already exists, so write the effort before the
+# start and the launcher picks it up without an extra restart. On a first
+# install the preset is created during setup; that case is handled after the
+# first healthy start below.
+QWEN4_EFFORT_PREAPPLIED=0
+if ((IS_QWEN4)); then
+    if set_qwen4_preset_effort; then
+        QWEN4_EFFORT_PREAPPLIED=1
+        log "Qwen4 preset $PRESET: effort $EFFORT."
+    fi
+fi
+
 if ! start_unit "$UNIT"; then
     rollback_compose_service "$UNIT" "$SERVICE_DIR" "$PROJECT" "$CONTAINER"
     die "Failed to start $UNIT."
@@ -893,6 +961,45 @@ else
             die "Strata restarted before becoming healthy. Check the container log for the reason."
         fi
         die "Strata did not become healthy."
+    fi
+fi
+
+if ((IS_QWEN4)); then
+    if ((QWEN4_EFFORT_PREAPPLIED == 0)); then
+        # The entrypoint writes the preset around the first healthy start; give
+        # it a few seconds so a first install does not miss the file.
+        preset_ready=0
+        for ((attempt = 0; attempt < 30; attempt++)); do
+            if set_qwen4_preset_effort; then
+                preset_ready=1
+                break
+            fi
+            sleep 1
+        done
+        if ((preset_ready)); then
+            log "Setting Qwen4 effort to $EFFORT and restarting $UNIT."
+            systemctl --user restart "$UNIT"
+            if wait_http_running "$health_url" "${LLM_HEALTH_TIMEOUT:-1800}" "$CONTAINER" "Strata Qwen4 effort" "$HEALTH_PATTERN"; then
+                :
+            else
+                rc=$?
+                if ((rc == 2 || rc == 3)); then
+                    rollback_compose_service "$UNIT" "$SERVICE_DIR" "$PROJECT" "$CONTAINER"
+                    if ((rc == 2)); then
+                        die "Strata Qwen4 exited after setting effort $EFFORT."
+                    fi
+                    die "Strata Qwen4 restarted repeatedly after setting effort $EFFORT."
+                fi
+                warn "Strata Qwen4 is still preparing the model after setting effort $EFFORT."
+            fi
+        else
+            warn "Qwen4 preset $PRESET was not found; effort $EFFORT was not applied."
+        fi
+    fi
+    if qwen4_effort_applied; then
+        log "Qwen4 effort is $EFFORT."
+    else
+        warn "Qwen4 launch config does not report effort $EFFORT; check the preset and container log."
     fi
 fi
 
