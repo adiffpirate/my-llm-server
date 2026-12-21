@@ -3,7 +3,7 @@
 Reference host: RTX 5060 Ti 16 GB (sm_120), Ryzen 7 5700X (16 visible CPUs, no AVX-512), 52 GiB RAM.
 Basalt config: 512K context, NVFP4 KV, `max-running=1`, 24 GiB conversation cache / 5 slots, DFlash2 `spec=8`, `ple-io=direct`, vision dynamic (images + video), sampling `temp=1.0 top_p=0.95 top_k=20 min_p=0.0 presence_penalty=0.0 repetition_penalty=1.0`.
 
-## Concurrency / context (all measured with `bench.py`, greedy temp=0, older tables used effort=high; current default is xhigh)
+## Concurrency / context (all measured with `bench.py`, greedy temp=0, older tables used effort=high; current default is high)
 
 | Workload | Wall | Cache | Per-agent TG | Notes |
 | --- | ---: | ---: | ---: | --- |
@@ -27,4 +27,4 @@ Basalt config: 512K context, NVFP4 KV, `max-running=1`, 24 GiB conversation cach
 
 ## Effort
 
-Qwen4/Basalt accepts per-request `reasoning_effort`: `none`, `low`, `high`, `xhigh` (no `medium`). **Never cap per-response `max_tokens` below 50% of context** (262144 for 512K): a 4K cap caused `low` to loop, `high` to look best, and `xhigh` to exit with `RepeatedFormatError` after truncated responses — an artifact, not model behavior. Current server default is **`xhigh`** pending the full OpenCode `hardest3` all-efforts run; the tool uses OpenCode v2, auto-detects concurrency from `/metrics` `engine.conversation_cache_slots` (5 at 512K, 3 at 3x1M), runs effort waves up to that concurrency, has no step cap, and uses the 3 h task timeout. See `effort-calibration.md`.
+Qwen4/Basalt accepts per-request `reasoning_effort`: `none`, `low`, `high`, `xhigh` (no `medium`). **Never cap per-response `max_tokens` below 50% of context** (262144 for 512K): a 4K cap caused `low` to loop, `high` to look best, and `xhigh` to exit with `RepeatedFormatError` after truncated responses — an artifact, not model behavior. OpenCode `hardest3` all-efforts run (2026-12-21, 3 tasks × 4 efforts, no errors): `low`/`high`/`xhigh` tied on mean f2p (64.7%) with **`high` fastest** (1934 s mean agent vs 2796 s `low`, 3170 s `xhigh`; reasoning tokens 86k / 91k / 167k); `none` scored 32.4% f2p. No `hardest3` trial fully resolved (`bandit` consistently missed 1 p2p, `gql` 1 f2p, `obsidian` all 41 f2p); in the earlier 5-task smoke, `koota` resolved at `low` (71/71 f2p + 128/128 p2p) and high 70/71. Default is now **`high`**. The tool uses OpenCode v2, auto-detects concurrency from `/metrics` `engine.conversation_cache_slots` (5 at 512K, 3 at 3x1M), runs effort waves up to that concurrency, has no step cap, and uses the 3 h task timeout. See `effort-calibration.md`.

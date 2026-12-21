@@ -67,3 +67,21 @@ Outputs under `~/.local/state/llm-server/deepswe/runs/<timestamp>/` (or `--out-d
 ## Smoke validation
 
 OpenCode v2.2.5 plumbing was validated on `abs-module-cache-flags` with high effort and an explicit 90 s smoke guard (not a quality result): 15 steps, 28 unique tool calls, peak context 47,402 tokens, 19,299 reasoning tokens, `reasoning_effort=high` sent via variant, `max_completion_tokens=256000`; stopped by `AgentTimeoutError` at 90 s; empty patch, reward=0, f2p 0/20, p2p 3/3. A full `hardest3` all-efforts run uses the 3 h task timeout and auto-detected concurrency.
+
+## OpenCode `hardest3` all-efforts run (2026-12-21)
+
+3 tasks × 4 efforts = 12 trials, no errors, auto concurrency 5 (`engine.conversation_cache_slots=5`), 3 h task timeout, half-context `max_tokens` (262144). Results in `/home/luizkm/deepswe-local/run-hardest3-all-efforts/`.
+
+| Effort | Attempts | Mean f2p % | Mean p2p % | Resolved | Mean agent s | Mean steps | Reasoning tokens | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| none | 3 | 32.4 | 99.8 | 0 | 1217.7 | 193.3 | 0 | 251.9 |
+| low | 3 | 64.7 | 99.9 | 0 | 2796.3 | 94.0 | 86027 | 197.0 |
+| high | 3 | 64.7 | 99.8 | 0 | 1934.4 | 99.3 | 90623 | 201.8 |
+| xhigh | 3 | 64.7 | 99.9 | 0 | 3169.7 | 124.0 | 166646 | 196.0 |
+
+Per-task outcomes:
+- `gql-incremental-graphql-delivery`: `none` 0/17 f2p; `low`/`high`/`xhigh` 16/17 f2p (p2p 810–811/811).
+- `obsidian-linter-auto-table-of-contents`: 0/41 f2p at all four efforts, p2p 1131/1131.
+- `bandit-structured-nosec-directives`: `none` 67/69 f2p; `low`/`high`/`xhigh` 69/69 f2p but 281/282 p2p (1 regression test fails).
+
+**Chosen default: `high`** — tied with `low`/`xhigh` on mean f2p (64.7%), fastest mean agent time, and roughly half the reasoning tokens of `xhigh`. `none` is clearly worse. Note: in the earlier partial 5-task run, `koota-deferred-mutation-buffer` resolved at `low` (71/71 f2p + 128/128 p2p; `high` 70/71) and `updo-policy-alerting` reached 16/17 f2p at `low` vs 11/17 at `none`, while `obsidian` was 0/41 across all efforts.
