@@ -12,24 +12,28 @@ Use `scripts/deepswe-effort.py` to run DeepSWE tasks with the local model throug
 - **p2p (pass-to-pass):** existing regression tests that must keep passing. Shown as `passed/total`.
 - **reward / resolved:** `reward=1` (resolved yes) only when **all f2p and all p2p tests pass**. `resolved` is per **attempt/trial**, not a test count.
 - **partial:** fraction of all f2p+p2p tests passed; it is inflated by p2p when the patch is empty. Ignore it for quality.
-- Test totals vary by task (hundreds to thousands of tests); “suite” is tasks, not tests. The `hardest10` suite is 10 **tasks** from DeepSWE v1.1.
+- Test totals vary by task (hundreds to thousands of tests); “suite” is tasks, not tests. The `hardest5` suite is 5 **tasks** from DeepSWE v1.1.
 
 ## Suites
 
-`hardest10` is the only suite: the 10 lowest-pass-rate DeepSWE v1.1 tasks from the public heatmap (`1/76` to `13/71` pass on frontier configs):
+`hardest5` is the only suite: the 5 lowest-pass-rate DeepSWE v1.1 tasks from the public heatmap (`1/76` to `10/73` pass on frontier configs):
 
 - `gql-incremental-graphql-delivery`
 - `obsidian-linter-auto-table-of-contents`
 - `bandit-structured-nosec-directives`
 - `updo-policy-alerting`
 - `koota-deferred-mutation-buffer`
-- `effect-sse-httpapi-streaming`
-- `termenv-preserve-ansi-resets`
-- `quill-shared-toolbar-focus`
-- `vulture-persistent-analysis-cache`
-- `superjson-error-stack-serialization`
 
 These are deliberately hard stress tasks; a local 35B model can score 0 resolved and may run until the 3 h task timeout. Use `--tasks id1,id2` to select individual tasks.
+
+## Concurrency
+
+The script matches the tested server's supported agent concurrency instead of running trials one by one:
+
+- It calls `GET /metrics` with the API key and reads `engine.conversation_cache_slots`: **5** for the Basalt 512K profile (1 active slot + 5 parked conversation slots), **3** for the 3x1M profile.
+- `--concurrency 0` (default) auto-detects; `--concurrency N` overrides. If `/metrics` is unavailable it warns and falls back to 1.
+- Efforts run as sequential **waves**; within a wave up to `concurrency` tasks run in parallel, with at most one trial per task at a time (prevents same-task Docker image/tag races).
+- Docker image cleanup is scoped to each trial's task id, so concurrent trials do not delete each other's images.
 
 ## Harness, steps, time and compaction
 
@@ -42,15 +46,15 @@ These are deliberately hard stress tasks; a local 35B model can score 0 resolved
 ## Examples
 
 ```bash
-# full suite, all Qwen4/Basalt efforts, no step cap, 3 h task timeout
-python3 scripts/deepswe-effort.py --suite hardest10 --efforts none,low,high,xhigh
+# full suite, all Qwen4/Basalt efforts, auto concurrency (5 at 512K), no step cap, 3 h task timeout
+python3 scripts/deepswe-effort.py --suite hardest5 --efforts none,low,high,xhigh
 
 # quick plumbing only (short timeout validates Docker/Pier/OpenCode/proxy; not quality)
 python3 scripts/deepswe-effort.py --tasks abs-module-cache-flags \
   --efforts high --timeout 120
 ```
 
-Outputs under `~/.local/state/llm-server/deepswe/runs/<timestamp>/` (or `--out-dir`): `results.jsonl`, `summary.json`, `summary.csv`, per-trial proxy JSONL and Pier logs. Resume with the same `--out-dir`; completed `(task, effort, repeat)` pairs are skipped. Derived Docker images are removed after each trial; base task images are cleaned after all efforts for a task unless `--keep-images`.
+Outputs under `~/.local/state/llm-server/deepswe/runs/<timestamp>/` (or `--out-dir`): `results.jsonl`, `summary.json`, `summary.csv`, per-trial proxy JSONL and Pier logs. Resume with the same `--out-dir`; completed `(task, effort, repeat)` pairs are skipped. Derived task images are removed after each trial; pulled remote base images are cleaned after all efforts unless `--keep-images`.
 
 ## Environment / local-harness caveats
 
@@ -64,4 +68,4 @@ Outputs under `~/.local/state/llm-server/deepswe/runs/<timestamp>/` (or `--out-d
 
 ## Smoke validation
 
-OpenCode v2.2.5 plumbing was validated on `abs-module-cache-flags` with high effort and an explicit 90 s smoke guard (not a quality result): 15 steps, 28 unique tool calls, peak context 47,402 tokens, 19,299 reasoning tokens, `reasoning_effort=high` sent via variant, `max_completion_tokens=256000`; stopped by `AgentTimeoutError` at 90 s; empty patch, reward=0, f2p 0/20, p2p 3/3. A full `hardest10` all-efforts run uses the 3 h task timeout.
+OpenCode v2.2.5 plumbing was validated on `abs-module-cache-flags` with high effort and an explicit 90 s smoke guard (not a quality result): 15 steps, 28 unique tool calls, peak context 47,402 tokens, 19,299 reasoning tokens, `reasoning_effort=high` sent via variant, `max_completion_tokens=256000`; stopped by `AgentTimeoutError` at 90 s; empty patch, reward=0, f2p 0/20, p2p 3/3. A full `hardest5` all-efforts run uses the 3 h task timeout and auto-detected concurrency.

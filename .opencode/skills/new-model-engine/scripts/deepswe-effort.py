@@ -16,10 +16,12 @@ verifier remains `no-network`.  Results are for local model/effort calibration,
 not official leaderboard submission.
 
 Defaults: OpenCode v2 agent, no step cap, DeepSWE 3 h task timeout
-(--timeout 0), and max_tokens = half of context.
+(--timeout 0), max_tokens = half of context, and concurrency auto-detected
+from the server's /metrics `engine.conversation_cache_slots` (5 for the
+512K Basalt profile, 3 for the 3x1M profile).
 
 Usage:
-  python3 scripts/deepswe-effort.py --suite hardest10 --efforts none,low,high,xhigh
+  python3 scripts/deepswe-effort.py --suite hardest5 --efforts none,low,high,xhigh
   python3 scripts/deepswe-effort.py --tasks abs-module-cache-flags --efforts high
 """
 from __future__ import annotations
@@ -40,6 +42,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -50,20 +53,15 @@ DEEPSWE_REPO = "https://github.com/datacurve-ai/deep-swe.git"
 DEEPSWE_PIN = "0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea"
 PIER_SPEC = "datacurve-pier"
 
-# Hardest 10 by lowest pass rate in the public DeepSWE v1.1 heatmap
+# Hardest 5 by lowest pass rate in the public DeepSWE v1.1 heatmap
 # (https://deepswe.datacurve.ai/artifacts/v1.1/heatmap.json, 8 configs).
 SUITES: dict[str, list[str]] = {
-    "hardest10": [
+    "hardest5": [
         "gql-incremental-graphql-delivery",           # 1/76
         "obsidian-linter-auto-table-of-contents",     # 1/76
         "bandit-structured-nosec-directives",         # 1/75
         "updo-policy-alerting",                       # 3/75
         "koota-deferred-mutation-buffer",             # 10/73
-        "effect-sse-httpapi-streaming",               # 12/76
-        "termenv-preserve-ansi-resets",               # 12/73
-        "quill-shared-toolbar-focus",                 # 13/75
-        "vulture-persistent-analysis-cache",          # 13/75
-        "superjson-error-stack-serialization",        # 13/71
     ],
 }
 
@@ -149,8 +147,12 @@ class OpenCodeV2(OpenCode):
 """
 
 
+_LOG_LOCK = threading.Lock()
+
+
 def log(msg: str) -> None:
-    print(f"[deepswe-effort] {msg}", flush=True)
+    with _LOG_LOCK:
+        print(f"[deepswe-effort] {msg}", flush=True)
 
 
 def now_iso() -> str:
@@ -232,6 +234,25 @@ def api_key_from_file(path: Path) -> str:
     if not key:
         raise SystemExit(f"API key file is empty: {path}")
     return key
+
+
+def detect_concurrency(base: str, real_key: str) -> tuple[int | None, str]:
+    """Read supported agent concurrency from the server metrics endpoint."""
+    try:
+        req = urllib.request.Request(
+            base + "/metrics",
+            headers={"Authorization": f"Bearer {real_key}"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            metrics = json.load(resp)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"metrics unavailable: {exc}"
+    engine = metrics.get("engine") if isinstance(metrics, dict) else None
+    if isinstance(engine, dict):
+        slots = engine.get("conversation_cache_slots")
+        if isinstance(slots, int) and slots > 0:
+            return slots, f"engine.conversation_cache_slots={slots}"
+    return None, "engine.conversation_cache_slots missing"
 
 
 class RecordingProxy:
@@ -487,19 +508,29 @@ def docker_image_list(env: dict) -> dict[str, tuple[str, str]]:
     return images
 
 
-def cleanup_trial_images(env: dict, before: dict[str, tuple[str, str]], keep: bool) -> None:
+def cleanup_task_images(env: dict, task_id: str, keep: bool) -> None:
+    """Remove task-derived Docker images (safe with concurrent tasks).
+
+    Pier names task-derived images with the task id (for example
+    `hb__datacurve-<task>`, `hb__datacurve-<task>__agent-<hash>`, or
+    `<task>__<trial>-main`).  Cleanup is scoped to that task id so other
+    concurrent trials keep their images; pulled remote base images are protected
+    here and removed after all efforts finish.
+    """
     if keep:
         return
     after = docker_image_list(env)
     protected_repo = "public.ecr.aws/d3j8x8q7/swe-bench-202605:"
+    needle = task_id.lower()
     candidates = []
     for image_id, (ref, _) in after.items():
-        if image_id in before:
+        low = ref.lower()
+        if needle not in low:
             continue
         if ref.startswith(protected_repo):
             continue
-        # Pier names derived images <task>__<trial>[-main:latest] or hb__<task>.
-        if "__" in ref or ref.startswith("hb__"):
+        # Only remove task-derived images, never unrelated local images.
+        if "__" in ref or low.startswith("hb__"):
             candidates.append(image_id)
     if candidates:
         run(["docker", "image", "rm", "-f", *candidates], env=env, check=False)
@@ -748,13 +779,16 @@ def print_summary(rows: list[dict]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--suite", default="hardest10",
-                    help=f"task preset (default hardest10): {', '.join(SUITES)}")
+    ap.add_argument("--suite", default="hardest5",
+                    help=f"task preset (default hardest5): {', '.join(SUITES)}")
     ap.add_argument("--tasks", help="comma-separated DeepSWE task IDs (overrides --suite)")
     ap.add_argument("--limit", type=int, default=0, help="first N selected tasks (0=all)")
     ap.add_argument("--efforts", default="none,low,high,xhigh",
                     help="comma-separated reasoning_effort values (default: all Qwen4/Basalt "
                          "efforts none,low,high,xhigh)")
+    ap.add_argument("--concurrency", type=int, default=0,
+                    help="max concurrent trials (0=auto from /metrics "
+                         "engine.conversation_cache_slots; default 0)")
     ap.add_argument("--repeat", type=int, default=1, help="attempts per task/effort")
     ap.add_argument("--opencode-version", default="2.2.5",
                     help="OpenCode v2 version installed in the task sandbox (default 2.2.5, "
@@ -808,6 +842,9 @@ def main() -> int:
     if not efforts:
         print("no efforts selected", file=sys.stderr)
         return 2
+    if args.concurrency < 0:
+        print("--concurrency must be 0 (auto) or a positive integer", file=sys.stderr)
+        return 2
 
     deepswe_dir = Path(args.deepswe_dir).expanduser()
     commit = ensure_deepswe(deepswe_dir, args.deepswe_commit)
@@ -838,13 +875,23 @@ def main() -> int:
         log(f"server health: {health.strip()[:160]}")
     except Exception as exc:  # noqa: BLE001
         log(f"warning: could not read {base}/health: {exc}")
+    if args.concurrency > 0:
+        concurrency = args.concurrency
+        concurrency_source = "--concurrency"
+    else:
+        detected, detail = detect_concurrency(base, real_key)
+        concurrency = detected or 1
+        concurrency_source = f"auto: {detail}"
+        if detected is None:
+            log(f"warning: could not auto-detect server concurrency ({detail}); using 1")
     host = lan_ip()
     timeout_label = (f"{args.timeout:g}s" if args.timeout and args.timeout > 0
                      else "task default (10800s)")
     log(f"DeepSWE {commit[:12]}, agent=opencode v{args.opencode_version}, "
         f"tasks={len(tasks)} ({','.join(tasks)}), attempts_per_setting={args.repeat}, "
-        f"efforts={','.join(efforts)}, timeout={timeout_label}, "
-        f"max_tokens={args.max_tokens}, model={args.model}, host={host}, base={base}")
+        f"efforts={','.join(efforts)}, concurrency={concurrency} ({concurrency_source}), "
+        f"timeout={timeout_label}, max_tokens={args.max_tokens}, "
+        f"model={args.model}, host={host}, base={base}")
     if args.dry_run:
         for task in tasks:
             for effort in efforts:
@@ -871,131 +918,204 @@ def main() -> int:
             except json.JSONDecodeError:
                 pass
 
-    def append_result(rec: dict) -> None:
-        results.append(rec)
-        with results_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(rec) + "\n")
-        summary_path.write_text(json.dumps(summary_rows(results), indent=2) + "\n")
+    result_lock = threading.Lock()
 
-    env_before_task: dict[str, tuple[str, str]] = {}
+    def append_result(rec: dict) -> None:
+        with result_lock:
+            results.append(rec)
+            with results_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+            summary_path.write_text(json.dumps(summary_rows(results), indent=2) + "\n")
+
+    images_before_run = docker_image_list(docker_env)
+    task_dirs: dict[str, Path] = {}
+    base_images: dict[str, str | None] = {}
     for task in tasks:
-        log(f"=== task {task} ===")
-        env_before_task = docker_image_list(docker_env)
         task_dir = prepare_task(deepswe_dir, task, tasks_work, args.timeout or None)
-        base_image = docker_image_ref(task_dir)
-        for effort in efforts:
+        task_dirs[task] = task_dir
+        base_images[task] = docker_image_ref(task_dir)
+    effort_list = list(dict.fromkeys([*efforts, "none", "low", "high", "xhigh"]))
+
+    def run_trial(task: str, effort: str, repeat: int) -> dict:
+        job_name = f"{task}__eff-{effort}__r{repeat}"
+        job_dir = jobs_root / job_name
+        if job_dir.exists():
+            shutil.rmtree(job_dir)
+        proxy_log = out_dir / f"proxy-{task}-{effort}-r{repeat}.jsonl"
+        proxy_log.unlink(missing_ok=True)
+        client_token = secrets.token_urlsafe(24)
+        proxy = RecordingProxy(base, real_key, proxy_log, client_token)
+        port = proxy.start()
+        container_base = f"http://{host}:{port}/v1"
+        model_config = {
+            "name": args.model,
+            "limit": {
+                "context": args.context_window,
+                "output": args.max_tokens,
+            },
+            "capabilities": {
+                "tools": True,
+                "reasoning": {"supported": True, "effort": effort_list},
+            },
+            "variants": [
+                {"id": name, "body": {"reasoning_effort": name}}
+                for name in effort_list
+            ],
+        }
+        opencode_config = {
+            "$schema": "https://opencode.ai/config.json",
+            "providers": {
+                "local": {
+                    "name": "Local OpenAI-compatible",
+                    "env": ["LOCAL_API_KEY"],
+                    "package": "@opencode/ai/providers/openai-compatible",
+                    "settings": {
+                        "baseURL": container_base,
+                        "encoding": "none",
+                    },
+                    "models": {args.model: model_config},
+                }
+            },
+            "compaction": {"auto": True},
+        }
+        cmd = [
+            "uv", "run", "--with", PIER_SPEC, "python", str(launcher),
+            "run", "-p", str(task_dirs[task]),
+            "--agent-import-path", "opencode_v2_agent:OpenCodeV2",
+            "--model", f"local/{args.model}#{effort}",
+            "--ak", f"opencode_config={json.dumps(opencode_config)}",
+            "--ae", f"LOCAL_API_KEY={client_token}",
+            "--ae", f"OPENAI_BASE_URL={container_base}",
+            "--ae", f"OPENAI_API_KEY={client_token}",
+            "--env", "docker",
+            "--yes",
+            "--n-concurrent", "1",
+            "--delete",
+            "--jobs-dir", str(jobs_root),
+            "--job-name", job_name,
+        ]
+        log(f"run agent=opencode task={task} effort={effort} "
+            f"repeat={repeat} proxy={container_base}")
+        job_started = time.monotonic()
+        stdout_path = out_dir / f"pier-{task}-{effort}-r{repeat}.log"
+        timeout_guard = (args.timeout if args.timeout and args.timeout > 0
+                         else 10800) + 2100
+        rc = 0
+        try:
+            run_env = {**os.environ, **docker_env}
+            py_path = str(WORKDIR)
+            if run_env.get("PYTHONPATH"):
+                py_path = py_path + ":" + run_env["PYTHONPATH"]
+            run_env["PYTHONPATH"] = py_path
+            with stdout_path.open("w", encoding="utf-8") as out_fh:
+                proc = subprocess.run(
+                    cmd, cwd=str(jobs_root), env=run_env,
+                    stdout=out_fh, stderr=subprocess.STDOUT,
+                    timeout=timeout_guard,
+                )
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            rc = 124
+            log(f"warning: Pier invocation timed out task={task} effort={effort}")
+        finally:
+            proxy.stop()
+            cleanup_task_images(docker_env, task, args.keep_images)
+        records = parse_proxy_log(proxy_log)
+        rec = summarize_trial(task, effort, repeat, job_dir, job_started,
+                              records, rc, host, args.model)
+        rec["agent"] = "opencode"
+        append_result(rec)
+        if rec.get("reward") is None:
+            status = "resolved=N/A"
+        else:
+            status = "resolved=YES" if rec.get("resolved") else "resolved=NO"
+        f2p = fmt_test_counts(rec.get("f2p_passed"), rec.get("f2p_total"))
+        p2p = fmt_test_counts(rec.get("p2p_passed"), rec.get("p2p_total"))
+        log(f"result task={task} effort={effort} trial={repeat}: {status} "
+            f"(reward={rec.get('reward')}, f2p={f2p}, p2p={p2p}, "
+            f"steps={rec.get('steps')}, exit={rec.get('exit_status')}, "
+            f"peak_ctx={rec.get('peak_context_tokens')}, "
+            f"compactions={rec.get('compactions')}, "
+            f"agent_s={rec.get('agent_execution_s')}, "
+            f"out_tok={rec.get('output_tokens')}, "
+            f"reason_tok={rec.get('llm_reasoning_tokens')}, "
+            f"decode={rec.get('llm_decode_tok_s')} tok/s)")
+        if rec.get("error"):
+            log(f"error: {rec['error']}")
+        return rec
+
+    def run_trial_guarded(task: str, effort: str, repeat: int) -> dict:
+        try:
+            return run_trial(task, effort, repeat)
+        except Exception as exc:  # noqa: BLE001
+            rec = {
+                "task": task,
+                "effort": effort,
+                "repeat": repeat,
+                "agent": "opencode",
+                "host": host,
+                "model": args.model,
+                "timestamp": now_iso(),
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            append_result(rec)
+            log(f"error task={task} effort={effort} trial={repeat}: {rec['error']}")
+            return rec
+
+    # Run one effort wave at a time; within a wave, at most one trial per task
+    # runs at once and up to `concurrency` trials run in parallel.
+    for effort in efforts:
+        pending: dict[str, list[int]] = {}
+        for task in tasks:
+            repeats: list[int] = []
             for repeat in range(1, args.repeat + 1):
                 key = (task, effort, repeat)
                 if key in done_keys:
                     log(f"skip {task} effort={effort} repeat={repeat} (already done)")
-                    continue
-                job_name = f"{task}__eff-{effort}__r{repeat}"
-                job_dir = jobs_root / job_name
-                if job_dir.exists():
-                    shutil.rmtree(job_dir)
-                proxy_log = out_dir / f"proxy-{task}-{effort}-r{repeat}.jsonl"
-                client_token = secrets.token_urlsafe(24)
-                proxy = RecordingProxy(base, real_key, proxy_log, client_token)
-                port = proxy.start()
-                container_base = f"http://{host}:{port}/v1"
-                effort_list = list(dict.fromkeys([*efforts, "none", "low", "high", "xhigh"]))
-                model_config = {
-                    "name": args.model,
-                    "limit": {
-                        "context": args.context_window,
-                        "output": args.max_tokens,
-                    },
-                    "capabilities": {
-                        "tools": True,
-                        "reasoning": {"supported": True, "effort": effort_list},
-                    },
-                    "variants": [
-                        {"id": name, "body": {"reasoning_effort": name}}
-                        for name in effort_list
-                    ],
-                }
-                opencode_config = {
-                    "$schema": "https://opencode.ai/config.json",
-                    "providers": {
-                        "local": {
-                            "name": "Local OpenAI-compatible",
-                            "env": ["LOCAL_API_KEY"],
-                            "package": "@opencode/ai/providers/openai-compatible",
-                            "settings": {
-                                "baseURL": container_base,
-                                "encoding": "none",
-                            },
-                            "models": {args.model: model_config},
-                        }
-                    },
-                    "compaction": {"auto": True},
-                }
-                cmd = [
-                    "uv", "run", "--with", PIER_SPEC, "python", str(launcher),
-                    "run", "-p", str(task_dir),
-                    "--agent-import-path", "opencode_v2_agent:OpenCodeV2",
-                    "--model", f"local/{args.model}#{effort}",
-                    "--ak", f"opencode_config={json.dumps(opencode_config)}",
-                    "--ae", f"LOCAL_API_KEY={client_token}",
-                    "--ae", f"OPENAI_BASE_URL={container_base}",
-                    "--ae", f"OPENAI_API_KEY={client_token}",
-                    "--env", "docker",
-                    "--yes",
-                    "--n-concurrent", "1",
-                    "--delete",
-                    "--jobs-dir", str(jobs_root),
-                    "--job-name", job_name,
-                ]
-                log(f"run agent=opencode task={task} effort={effort} "
-                    f"repeat={repeat} proxy={container_base}")
-                job_started = time.monotonic()
-                stdout_path = out_dir / f"pier-{task}-{effort}-r{repeat}.log"
-                timeout_guard = (args.timeout if args.timeout and args.timeout > 0
-                                 else 10800) + 2100
-                rc = 0
-                try:
-                    run_env = {**os.environ, **docker_env}
-                    py_path = str(WORKDIR)
-                    if run_env.get("PYTHONPATH"):
-                        py_path = py_path + ":" + run_env["PYTHONPATH"]
-                    run_env["PYTHONPATH"] = py_path
-                    with stdout_path.open("w", encoding="utf-8") as out_fh:
-                        proc = subprocess.run(
-                            cmd, cwd=str(jobs_root), env=run_env,
-                            stdout=out_fh, stderr=subprocess.STDOUT,
-                            timeout=timeout_guard,
-                        )
-                    rc = proc.returncode
-                except subprocess.TimeoutExpired:
-                    rc = 124
-                    log("warning: Pier invocation timed out")
-                finally:
-                    proxy.stop()
-                    cleanup_trial_images(docker_env, env_before_task,
-                                         args.keep_images)
-                records = parse_proxy_log(proxy_log)
-                rec = summarize_trial(task, effort, repeat, job_dir, job_started,
-                                      records, rc, host, args.model)
-                rec["agent"] = "opencode"
-                append_result(rec)
-                if rec.get("reward") is None:
-                    status = "resolved=N/A"
                 else:
-                    status = "resolved=YES" if rec.get("resolved") else "resolved=NO"
-                f2p = fmt_test_counts(rec.get("f2p_passed"), rec.get("f2p_total"))
-                p2p = fmt_test_counts(rec.get("p2p_passed"), rec.get("p2p_total"))
-                log(f"result task={task} effort={effort} trial={repeat}: {status} "
-                    f"(reward={rec.get('reward')}, f2p={f2p}, p2p={p2p}, "
-                    f"steps={rec.get('steps')}, exit={rec.get('exit_status')}, "
-                    f"peak_ctx={rec.get('peak_context_tokens')}, "
-                    f"compactions={rec.get('compactions')}, "
-                    f"agent_s={rec.get('agent_execution_s')}, "
-                    f"out_tok={rec.get('output_tokens')}, "
-                    f"reason_tok={rec.get('llm_reasoning_tokens')}, "
-                    f"decode={rec.get('llm_decode_tok_s')} tok/s)")
-                if rec.get("error"):
-                    log(f"error: {rec['error']}")
-        cleanup_base_image(docker_env, base_image, set(env_before_task), args.keep_images)
+                    repeats.append(repeat)
+            if repeats:
+                pending[task] = repeats
+        if not pending:
+            continue
+        log(f"=== effort {effort} ({len(pending)} task(s), "
+            f"concurrency={min(concurrency, len(pending))}) ===")
+        workers = max(1, min(concurrency, len(pending)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            while pending:
+                futures = []
+                for task in tasks:
+                    if pending.get(task):
+                        repeat = pending[task].pop(0)
+                        if not pending[task]:
+                            del pending[task]
+                        futures.append(pool.submit(run_trial_guarded, task, effort, repeat))
+                for fut in as_completed(futures):
+                    fut.result()
+
+    # Remove pulled remote task base images introduced by this run.
+    existing_images = docker_image_list(docker_env)
+    if not args.keep_images:
+        before_ids = set(images_before_run)
+        for task in tasks:
+            cleanup_task_images(docker_env, task, args.keep_images)
+            ref = base_images.get(task)
+            if not ref:
+                continue
+            for image_id, (image_ref, _) in existing_images.items():
+                if image_ref == ref and image_id not in before_ids:
+                    run(["docker", "image", "rm", "-f", image_id],
+                        env=docker_env, check=False)
+                    break
+    task_index = {t: i for i, t in enumerate(tasks)}
+    effort_index = {e: i for i, e in enumerate(efforts)}
+
+    def result_sort_key(r: dict):
+        return (effort_index.get(r.get("effort"), 999),
+                task_index.get(r.get("task"), 999),
+                int(r.get("repeat", 1)))
+
+    results.sort(key=result_sort_key)
 
     rows = summary_rows(results)
     summary_path.write_text(json.dumps(rows, indent=2) + "\n")
