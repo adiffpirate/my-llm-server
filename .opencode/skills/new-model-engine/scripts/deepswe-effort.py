@@ -519,11 +519,13 @@ def cleanup_task_images(env: dict, task_id: str, keep: bool) -> None:
         return
     after = docker_image_list(env)
     protected_repo = "public.ecr.aws/d3j8x8q7/swe-bench-202605:"
-    needle = task_id.lower()
+    # Pier truncates long task names to 32 characters in image names.
+    needle = task_id.lower()[:32]
+    markers = (f"{needle}__", f"hb__datacurve-{needle}")
     candidates = []
     for image_id, (ref, _) in after.items():
         low = ref.lower()
-        if needle not in low:
+        if not any(marker in low for marker in markers):
             continue
         if ref.startswith(protected_repo):
             continue
