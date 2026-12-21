@@ -7,7 +7,7 @@ description: Use when adding, testing, benchmarking, or tuning a new model+engin
 
 ## Overview
 
-Make a new model+engine combination a first-class, LAN-bound, rootless profile and choose every default from paired measurements, not guesses. Read `AGENTS.md` first; its installer contract and non-negotiables override this skill.
+Make a new model+engine combination a first-class, LAN-bound, rootless profile and choose every default from paired measurements, not guesses. The host is dedicated to that single model+engine profile: **no VRAM or RAM should go to waste** — use all of it to maximize performance and capacity (context, slots/cache, expert cache, vision, etc.), keeping only the minimum safety margin needed for stable load and operation. Read `AGENTS.md` first; its installer contract and non-negotiables override this skill.
 
 ## Targets
 
