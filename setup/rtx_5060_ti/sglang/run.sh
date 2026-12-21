@@ -254,6 +254,7 @@ Free disk:   ${free_gb} GB$(
     fi
 )
 EOF
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_KEY"
     exit 0
 fi
 
@@ -292,6 +293,7 @@ API:         http://$BIND_ADDR:$HOST_PORT/v1
 Logs:        journalctl --user -u $UNIT -f
 Container:   docker logs -f $CONTAINER
 EOF
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_KEY"
     if ((FIRST_INSTALL)); then
         printf 'First start: SGLang downloads the ~44 GB NVFP4 checkpoint before it listens; watch the container log.\n'
     fi

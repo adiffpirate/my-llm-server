@@ -264,6 +264,7 @@ if ((DRY_RUN)); then
     if ((PARALLEL > 1)); then
         printf 'Note:        multiple slots take VRAM from the expert cache; 1 is the tested profile here.\n'
     fi
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_KEY"
     exit 0
 fi
 
@@ -287,6 +288,7 @@ API:         http://$BIND_ADDR:$HOST_PORT/v1
 Logs:        journalctl --user -u $UNIT -f
 Container:   docker logs -f $CONTAINER
 EOF
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_KEY"
     if ((FIRST_INSTALL)); then
         printf 'First start: the model and pack were prepared before this service started; loading tens of GB takes minutes.\n'
     fi

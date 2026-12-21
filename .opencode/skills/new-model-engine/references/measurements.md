@@ -23,6 +23,7 @@ Basalt config: 512K context, NVFP4 KV, `max-running=1`, 24 GiB conversation cach
 - **Decode uses the CPU expert pool** (~32% of experts not in the GPU cache). 8 workers ~8.8 active cores / ~0.042–0.048 CPU core-s/token; 6 workers ~6.2–6.9 cores / ~0.033–0.037 core-s/token.
 - Paired interleaved results: slow host state 8w 166.8 vs 6w 167.2 tok/s; fast state 8w 209.3 vs 6w 209.2 tok/s — same speed, ~22% less CPU core-seconds/token. 4 workers was up to ~25% slower (141–173 vs 195–221 tok/s); 15 workers was worse than 8 at 512K (74 vs 104 tok/s).
 - Loaded idle container: ~0.005 CPU cores, GPU ~12.3 W (same as unloaded). CPU savings are smaller than GPU energy; avoid any speed loss for small CPU savings. Measure separately; `bench.py`'s per-phase CPU columns are whole-request averages, not phase-separated.
+- GPU clock locks (`nvidia-smi -lgc`) need root; the test host has a scoped `/etc/sudoers.d/nvidia-clocks` rule for `-pm 1`, `-lgc *` and `-rgc`. No model+engine clock value is recorded in `GPU_CLOCK_HINTS` yet; sweep and record only when asked.
 - The shared VM showed 160–220 tok/s decode states over time; always interleave/repeat comparisons.
 
 ## Effort

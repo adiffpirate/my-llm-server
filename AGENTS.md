@@ -27,6 +27,7 @@ Every engine installer must keep this interface; `up.sh` depends on it.
 - `--select-only` prints **only** shell-quoted assignments to stdout (`LLM_MODEL=...`, plus `LLM_MODEL_PATH=...` for a custom GGUF). `up.sh` evals this to ask about OpenWebUI *after* model selection. Menus/prompts/logs must go to stderr. It runs before Docker/GPU setup, so it must not require either.
 - The real install runs with `LLM_MODEL` exported; installers must honor it and skip the menu instead of asking twice.
 - Install order: checks → stop previous model services → network → `docker pull` → GPU smoke test → write `.env` + `compose.yml` → `install_compose_unit` → start → wait health → `enable_unit` → `activate_generic_unit` → `write_service_state` → `print_summary`.
+- When a profile has a measured energy-efficient GPU clock in `lib/common.sh` `GPU_CLOCK_HINTS`, `print_summary` and `--dry-run` must suggest `sudo nvidia-smi -pm 1 && sudo nvidia-smi -lgc 0,<MHz>` (via `suggest_gpu_clock`); installers never change host GPU clocks themselves.
 - Write `CONFIG_SIG=$(config_signature ...)` into `.env`. `up.sh` skips the install when the signature still matches and the unit is active. **Bump `TEMPLATE_VERSION` whenever the generated Compose file, unit, or health behavior changes**, otherwise changes silently don't apply.
 - `wait_http_running` returns `0` ready, `1` timeout, `2` container exited, `3` restarted. Roll back on `2`/`3`; do not ignore them.
 

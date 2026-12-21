@@ -122,6 +122,7 @@ API:       http://$BIND_ADDR:$HOST_PORT/v1
 Model dir: $MODEL_ROOT
 Config:    $SERVICE_DIR
 EOF
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_KIND"
     exit 0
 fi
 
@@ -142,6 +143,7 @@ API:       http://$BIND_ADDR:$HOST_PORT/v1
 Logs:      journalctl --user -u $UNIT -f
 Container: docker logs -f $CONTAINER
 EOF
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_KIND"
 }
 
 if [[ "${LLM_FORCE_REINSTALL:-0}" != "1" ]] && \

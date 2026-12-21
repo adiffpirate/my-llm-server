@@ -468,6 +468,7 @@ Free disk:   ${free_gb} GB$(
     fi
 )
 EOF
+        suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_SIZE"
         exit 0
     fi
     SPEED_LINE=""
@@ -512,6 +513,7 @@ Free disk:   ${free_gb} GB$(
     fi
 )
 EOF
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_SIZE"
     exit 0
 fi
 
@@ -603,6 +605,7 @@ Container:   docker logs -f $CONTAINER
 Model dir:   $MODEL_DIR
 Data volume: $VOLUME
 EOF
+        suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_SIZE"
         if ((FIRST_INSTALL)); then
             printf 'First start prepares the trunk/MTP runtime and pack; watch the container log.\n'
         fi
@@ -639,6 +642,7 @@ ${MTP_LINE}API:         http://$BIND_ADDR:$HOST_PORT/v1
 Logs:        journalctl --user -u $UNIT -f
 Container:   docker logs -f $CONTAINER
 EOF
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_SIZE"
     if ((FIRST_INSTALL)); then
         printf 'First start: the model download/preparation can take hours; watch the container log.\n'
     fi

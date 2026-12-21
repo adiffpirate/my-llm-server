@@ -292,6 +292,7 @@ Free disk:   ${free_gb} GB$(
         fi
     )
 EOF
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_KEY"
     exit 0
 fi
 
@@ -327,6 +328,7 @@ Container:  docker logs -f $CONTAINER
 Model dir:  $MODEL_DIR
 Image:      $IMAGE
 EOF
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_KEY"
     if ((FIRST_INSTALL)); then
         printf 'First start: the model pack is downloaded/built if needed; watch the container log.\n'
     fi

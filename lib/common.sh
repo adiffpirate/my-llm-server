@@ -22,6 +22,32 @@ warn() { printf 'warning: %s\n' "$*" >&2; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Measured energy-efficient GPU clock locks (MHz) by
+# "<hardware>/<engine>/<model>". Add an entry only after an on-host paired
+# clock sweep; leave it absent when the model+engine has no measured value.
+GPU_CLOCK_HINTS=(
+    # "rtx_5060_ti/basalt/qwen4-nvfp4=1700"
+)
+
+# Print the suggested root command for a profile's measured GPU clock, if any.
+# Installers only suggest it; they never change host GPU clocks themselves.
+# LLM_GPU_CLOCK_MHZ overrides the table for ad-hoc experiments.
+suggest_gpu_clock() {
+    local hardware="${1:?}" engine="${2:?}" model="${3:-}" key mhz entry
+    key="$hardware/$engine/$model"
+    mhz="${LLM_GPU_CLOCK_MHZ:-}"
+    if [[ -z "$mhz" ]]; then
+        for entry in "${GPU_CLOCK_HINTS[@]}"; do
+            if [[ "$entry" == "$key="* ]]; then
+                mhz="${entry##*=}"
+                break
+            fi
+        done
+    fi
+    [[ "$mhz" =~ ^[0-9]+$ ]] || return 0
+    printf 'GPU clock:   sudo nvidia-smi -pm 1 && sudo nvidia-smi -lgc 0,%s\n' "$mhz"
+}
+
 if ((EUID == 0)); then
     die "Run this as your normal user, not as root; the services are user-scoped."
 fi

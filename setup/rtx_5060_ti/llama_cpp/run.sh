@@ -190,6 +190,7 @@ Free disk:  ${free_gb} GB$(
         fi
     )
 EOF
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_KEY"
     exit 0
 fi
 
@@ -219,6 +220,7 @@ Logs:       journalctl --user -u $UNIT -f
 Container:  docker logs -f $CONTAINER
 Model dir:  $MODEL_DIR
 EOF
+    suggest_gpu_clock "$HARDWARE" "$ENGINE" "$MODEL_KEY"
     if ((FIRST_INSTALL)); then
         printf 'First start: the CPU/GPU split needs a few seconds after the GGUF is in the page cache.\n'
     fi
