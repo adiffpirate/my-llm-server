@@ -12,17 +12,15 @@ Use `scripts/deepswe-effort.py` to run DeepSWE tasks with the local model throug
 - **p2p (pass-to-pass):** existing regression tests that must keep passing. Shown as `passed/total`.
 - **reward / resolved:** `reward=1` (resolved yes) only when **all f2p and all p2p tests pass**. `resolved` is per **attempt/trial**, not a test count.
 - **partial:** fraction of all f2p+p2p tests passed; it is inflated by p2p when the patch is empty. Ignore it for quality.
-- Test totals vary by task (hundreds to thousands of tests); “suite” is tasks, not tests. The `hardest5` suite is 5 **tasks** from DeepSWE v1.1.
+- Test totals vary by task (hundreds to thousands of tests); “suite” is tasks, not tests. The `hardest3` suite is 3 **tasks** from DeepSWE v1.1.
 
 ## Suites
 
-`hardest5` is the only suite: the 5 lowest-pass-rate DeepSWE v1.1 tasks from the public heatmap (`1/76` to `10/73` pass on frontier configs):
+`hardest3` is the only suite: the 3 lowest-pass-rate DeepSWE v1.1 tasks from the public heatmap (`1/76`, `1/76`, and `1/75` pass on frontier configs):
 
 - `gql-incremental-graphql-delivery`
 - `obsidian-linter-auto-table-of-contents`
 - `bandit-structured-nosec-directives`
-- `updo-policy-alerting`
-- `koota-deferred-mutation-buffer`
 
 These are deliberately hard stress tasks; a local 35B model can score 0 resolved and may run until the 3 h task timeout. Use `--tasks id1,id2` to select individual tasks.
 
@@ -47,7 +45,7 @@ The script matches the tested server's supported agent concurrency instead of ru
 
 ```bash
 # full suite, all Qwen4/Basalt efforts, auto concurrency (5 at 512K), no step cap, 3 h task timeout
-python3 scripts/deepswe-effort.py --suite hardest5 --efforts none,low,high,xhigh
+python3 scripts/deepswe-effort.py --suite hardest3 --efforts none,low,high,xhigh
 
 # quick plumbing only (short timeout validates Docker/Pier/OpenCode/proxy; not quality)
 python3 scripts/deepswe-effort.py --tasks abs-module-cache-flags \
@@ -68,4 +66,4 @@ Outputs under `~/.local/state/llm-server/deepswe/runs/<timestamp>/` (or `--out-d
 
 ## Smoke validation
 
-OpenCode v2.2.5 plumbing was validated on `abs-module-cache-flags` with high effort and an explicit 90 s smoke guard (not a quality result): 15 steps, 28 unique tool calls, peak context 47,402 tokens, 19,299 reasoning tokens, `reasoning_effort=high` sent via variant, `max_completion_tokens=256000`; stopped by `AgentTimeoutError` at 90 s; empty patch, reward=0, f2p 0/20, p2p 3/3. A full `hardest5` all-efforts run uses the 3 h task timeout and auto-detected concurrency.
+OpenCode v2.2.5 plumbing was validated on `abs-module-cache-flags` with high effort and an explicit 90 s smoke guard (not a quality result): 15 steps, 28 unique tool calls, peak context 47,402 tokens, 19,299 reasoning tokens, `reasoning_effort=high` sent via variant, `max_completion_tokens=256000`; stopped by `AgentTimeoutError` at 90 s; empty patch, reward=0, f2p 0/20, p2p 3/3. A full `hardest3` all-efforts run uses the 3 h task timeout and auto-detected concurrency.
