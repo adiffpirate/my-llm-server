@@ -17,11 +17,12 @@ Make a new model+engine combination a first-class, LAN-bound, rootless profile a
 | Agents | Minimum **1**, ideally **3**, **5 apex**. Serve 3–5 independent conversations; measure `bench.py` agentic 3 and 5 agents and true slots, and check `GET /metrics` `engine.conversation_cache_slots` to size DeepSWE concurrency (5 on Qwen4/Basalt 512K, 3 on 3x1M). On Qwen4/Basalt **1 active slot + conversation cache** won (3 true slots slower; 5 simultaneous 512K slots did not fit). |
 | RAM/VRAM | Dedicated host: no idle RAM. Size the conversation-cache cap for 5×512K (~18.9 GiB) or 3×1M (~21.5 GiB) with zero evictions; it is a cap, not reserved upfront. Host model/config stay read-only; `down.sh` never deletes host model folders. |
 | CPU energy | Sweep `LLM_POOL_WORKERS` in paired/interleaved runs. On Qwen4/Basalt **6 matched 8-worker decode with ~22% fewer CPU core-seconds/token**; prefill was GPU-bound and unchanged (1–8 workers); ≤4 was up to ~25% slower, 15 worse. Judge speed, CPU core-seconds/token, GPU W. |
+| Vision | **Mandatory**: every profile must support vision (images, plus video when the model/engine supports it). If VRAM is tight, offload the vision tower/encoder to CPU/RAM rather than disabling vision; verify with a real image/MP4. |
 | Effort | Run the DeepSWE `hardest3` suite with OpenCode v2 for all supported efforts; choose the lowest effort matching best quality within noise. Qwen4/Basalt accepts `none, low, high, xhigh` (no `medium`); effort is per-request. Use at least **50% of context as per-response `max_tokens`** (never 4K). The script auto-detects concurrency from `/metrics` `engine.conversation_cache_slots` and runs effort waves with up to that many concurrent trials. Current default is `high` after the OpenCode `hardest3` all-efforts run: `low`/`high`/`xhigh` tied on mean f2p (64.7%) and `high` was fastest (1934 s mean agent vs 2796 s `low`, 3170 s `xhigh`; no resolved trials); `none` was worse (32.4%). |
 
 ## Workflow
 
-1. **Recon.** Verify pack/quant reality (do not assume NVFP4 when only MXFP4 exists), disk/RAM/VRAM, engine start (`--gpu-plan`/`doctor`), and `/props` + `/v1/models` claims; test a real image/MP4 when claimed.
+1. **Recon.** Verify pack/quant reality (do not assume NVFP4 when only MXFP4 exists), disk/RAM/VRAM, engine start (`--gpu-plan`/`doctor`), and `/props` + `/v1/models` claims; vision is mandatory, so test a real image/MP4 and offload the vision tower/encoder to CPU/RAM if VRAM is tight.
 2. **Install.** Follow the `AGENTS.md` installer contract: `--dry-run`/`--select-only` (stdout assignments only), honor exported `LLM_MODEL`, rootless Docker only, hardened read-only container, generated API key, LAN `0.0.0.0`, install order + health rollback, `CONFIG_SIG` over every knob, `TEMPLATE_VERSION` bump for generated/health changes, update `up.sh`, `down.sh`, README, AGENTS.
 3. **Tune speed.** Run `bench.py` one-shot and agentic 3/5-agent ladders; record wall, cache %, per-agent TG, VRAM/RAM, evictions. Keep warm/cold, effort, sampling and pool-worker conditions explicit in tables.
 4. **Tune energy.** Measure prefill/decode separately (GPU W + CPU core-seconds; this VM has no RAPL) and loaded idle power. Prefer fewer CPU workers only down to the speed knee; GPU dominates energy.
@@ -31,6 +32,7 @@ Make a new model+engine combination a first-class, LAN-bound, rootless profile a
 ## Common mistakes
 
 - **Slots ≠ agents.** Measure conversation-cache interleaving vs true simultaneous slots.
+- **Disabling vision to save VRAM.** Vision is mandatory; offload the vision tower/encoder to CPU/RAM when VRAM is tight instead of turning it off.
 - **Over-cutting CPU workers.** Below the knee decode stalls and GPU energy/token rises; interleave A/B because this shared VM drifts.
 - **Single samples.** Repeat paired configs; check draft acceptance, cache, temperature, and effort differences.
 - **Confusing trial counts with test counts or step caps.** Report per attempt: `reward`, `resolved`, `f2p passed/total`, `p2p passed/total`, `steps`, `exit`. The script uses **OpenCode v2** with **no step cap** and the DeepSWE 3 h task timeout; `peak_ctx` shows context growth and OpenCode native compaction is enabled.
