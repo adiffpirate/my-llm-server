@@ -13,6 +13,7 @@ Setup for a 16 GB RTX 5060 Ti. `hardware.conf` matches GPUs named `RTX 5060 Ti` 
 - `LLM_POOL_WORKERS=4` (measured power/speed knee; `auto` or `0` restores the engine default)
 - DeepSeek: `LLM_PARALLEL=3`, `LLM_POOL_WORKERS=8` (CPU expert threads)
 - Strata Qwen4-35B-A3B: UD-Q4_K_XL, 512K context, one slot, int8 KV, MTP on, CPU vision, `xhigh` reasoning effort, 16 GiB conversation cache (12 GiB fallback; 1M is capacity-only)
+- Basalt Qwen4-35B-A3B: NVFP4 pack and KV, 512K context, one active slot plus 24 GiB conversation cache (5 parked slots), vision + video dynamic, 6 CPU expert workers (energy default; matches 8-worker decode with ~22% less CPU), DFlash2 drafter, `xhigh` effort (current default), sampling temp 1.0 / top_p 0.95 / top_k 20 / min_p 0.0 / presence_penalty 0.0 / repetition_penalty 1.0
 - Project Maya (GLM-5.3-Flash): Maya-XS, 32K context, one request, int8 KV; text only
 - llama.cpp Qwen4-35B-A3B: UD-Q4_K_XL, 640K context, five slots, Q8 KV, text only (vision/video needs SGLang)
 
@@ -187,6 +188,34 @@ TokenSpeed also has day-0 Qwen4 support, but its recipe assumes the weights are 
 
 SGLang cannot offload Qwen4's vision tower to the CPU in this image. Encoder disaggregation (`--encoder-only` / `--language-only`) supports Qwen2/Qwen3-VL and a few other architectures, not `Qwen4MoeForConditionalGeneration`; the encoder service also runs the ViT on CUDA. Only image preprocessing uses the CPU, so the ~0.8 GB vision tower remains in VRAM.
 
+### Qwen4 / Basalt 0.10.0
+
+`LLM_ENGINE=basalt` runs the Basalt **0.10.0** Blackwell engine in a locally built CUDA 13 image and serves **Qwen4-35B-A3B** from the `jesdga/Qwen4-35B-A3B-Basalt` **NVFP4** pack (`Qwen4-35B-A3B-NVFP4.basalt`, 32 GiB, SHA-256 `09bc931b…3d07c0`). The pack is a read-only host bind mount under `models/basalt/qwen4-nvfp4`; engine logs and cache live in the `llm-server-<hardware>-basalt-basalt-data` Docker volume. The image is built once from `nvidia/cuda:13.0.2-runtime-ubuntu24.04` plus the pinned release archive and reused.
+
+**Defaults:**
+
+- **512K context** (`LLM_CONTEXT=512k`), **NVFP4 KV** (`LLM_KV=nvfp4`), vision and video on (`LLM_VISION=on`, dynamic encoder), reasoning effort `xhigh` (`LLM_EFFORT`; current default while the OpenCode DeepSWE `hardest10` all-efforts suite runs; always keep per-response `max_tokens` ≥50% of context). Sampling defaults: `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0`. A 2-second 320×240 MP4 was described correctly in 1.2 s (`video: true` in `/props` and `/v1/models`).
+- **One active slot plus conversation cache** (`LLM_PARALLEL=1`, `LLM_CONVERSATION_CACHE_MIB=24576`, `LLM_CONVERSATION_CACHE_SLOTS=5`). This is the fastest multi-agent profile on 16 GB: requests take turns at full engine speed and the other conversations park in RAM. The host is dedicated to this model, so the 24 GiB cache budget uses otherwise-idle RAM: three 512K conversations park in ~11.2 GiB and five in ~18.9 GiB, with no evictions or refusals. `LLM_PARALLEL=3` is accepted and the elastic KV pool's ceiling is exactly `3 × 524,288` tokens at 512K, but the full 512K 3-agent benchmark was slower with three concurrent slots (486 s, per-request TG 84–107 tok/s and a 251 s final round from KV/preemption pressure) than with one slot + cache (308 s, per-request TG 196–245 tok/s). Five simultaneous 512K slots do not fit.
+- **6 CPU expert workers** (`LLM_POOL_WORKERS=6`): the energy default. Paired tests matched 8-worker decode speed (~167 vs 167 tok/s slow host state; ~209 vs 209 fast) while using ~22% fewer CPU core-seconds/token (0.033–0.037 vs 0.042–0.048). Prefill is GPU-bound and unchanged across 1–8 workers (134K tokens: 10,336–10,390 tok/s, ~1.95 CPU cores, ~167 W GPU); 4 or fewer workers can be up to ~25% slower (141–173 vs 195–221 tok/s). At a 512K prompt 8 measured ~104 tok/s vs ~74 at the engine default 15 (`ple-io=ram` was ~103). `LLM_PLE=direct` (the 10.7 GiB n-gram table stays on SSD), DFlash2 drafter (`LLM_DRAFTER=dflash2`, `LLM_SPEC=8`; `LLM_MTP=off` sets spec 0).
+- **3x1M profile option:** `LLM_MODEL=qwen4-1m` (aliases `qwen4-35b-a3b-1m`, `qwen4-nvfp4-1m`, `nvfp4-1m`, `1m`, `3x1m`, `qwen4-3x1m`, `qwen4-35b-a3b-3x1m`) selects `LLM_CONTEXT=1m`, the 24 GiB cache and 3 parked conversation slots; the default `qwen4-nvfp4` and its aliases (`qwen4`, `qwen4-35b-a3b`, `nvfp4`, `qwen4-35b-a3b-nvfp4`, `512k`, `qwen4-512k`) keep 512K and 5 parked slots. Explicit `LLM_CONTEXT`/`LLM_CONVERSATION_CACHE_MIB`/`LLM_CONVERSATION_CACHE_SLOTS` still override the profile defaults.
+- `LLM_MODEL_PATH=/path/pack.basalt` mounts a custom `.basalt` pack instead. Other overrides: `LLM_EXPERT_CACHE`, `LLM_VRAM_RESERVE_MIB`, `LLM_CONVERSATION_CACHE_SLOTS`, `LLM_CONVERSATION_CACHE_MIB`, `LLM_BASALT_IMAGE`, `LLM_BASALT_BASE_IMAGE`.
+
+**Measurements (`bench.py` sends `temperature=0` per request, so these reflect greedy benchmarking; the server defaults are the sampling values above. Tables were measured with `LLM_EFFORT=high`; the current default is `xhigh` pending the OpenCode DeepSWE `hardest10` all-efforts run — `LLM_KV=nvfp4`, vision on, tables used pool-workers 8; the installed default is now 6 workers, which measured equal decode speed with ~22% less CPU work):**
+
+| Test | Result |
+| --- | ---: |
+| Single 508,190-token prompt, 128 generated | **8,091 tok/s PP / 102–104 tok/s TG** |
+| Full 1,032,243-token prompt, 64 generated (`--one-shot`, 1M config) | **6,213 tok/s PP / 49.8 tok/s TG**, 166.8 s wall |
+| 3-agent 512K ladder (10K→515K, 512 output), `max-running=1`, 16 GiB cache | **308.3 s wall**, 68.7% cache, **196–245 tok/s per-agent TG**, 33/33 OK |
+| 5-agent 512K ladder, `max-running=1`, 20 GiB cache (default now 24 GiB) | **549.6 s wall**, 68.7% cache, **222–239 tok/s per-agent TG**, 55/55 OK; 5 conversations parked = 18.9 GiB, 0 evictions/refusals |
+| **3-agent 1M ladder** (10K→1.04M, 512 output), `max-running=1`, 24 GiB cache | **688.0 s wall**, 71.3% cache, **171–245 tok/s per-agent TG**, 39/39 OK; 3 conversations parked = 21.5 GiB, 0 evictions/refusals; final 1.04M round 144.7 s / 141–190 tok/s TG |
+| 3-agent 512K ladder, `max-running=3` (true concurrent slots) | 486.5 s wall, 68.7% cache, 84–107 tok/s per-agent TG; final 515K round took 251 s from KV/preemption pressure |
+| Vision (640×400 PNG, dynamic) | correct description; 1.25 s wall in the 1M/early test |
+
+**512K vs 1M trade-off:** the 3-agent 1M ladder took **688.0 s** vs **308.3 s** at 512K (2.23× wall for the 1M context; 13 vs 11 rounds) and parked **21.5 GiB** vs **11.2 GiB** of conversations, still with zero evictions at the 24 GiB cache budget. Per-agent decode stayed in the same range (171–245 vs 196–245 tok/s; the final 1.04M round dropped to 141–190 tok/s) and cache reuse was 71.3% vs 68.7%; prefill falls with length (6.2–6.6k tok/s at 512K→576K, 5.2k at 865K, 4.1–4.6k at 1.04M). A 1M single prompt prefilled 1,032,243 tokens at **6,213 tok/s** and decoded at **49.8 tok/s** (166.8 s wall). Five agents at 1M do not fit the 52 GB host: five 1M conversations would need ~36 GiB of cache plus 17.4 GiB RAM experts; 512K stays the five-agent profile and 1M is the three-agent capacity profile.
+
+The 512K elastic KV ceiling at one slot is `524,288` tokens (VRAM `kv_room` 3.8 GB); at 1M it is `1,048,576` tokens (7.6 GB). `--kv int8` cannot reach 1M here (GPU plan max 973,824; 1M needs 320 expert slots minimum); `--kv nvfp4` starts at 1M with expert cache shrinking from 6,923 slots to ~2,612 at full context. The first install needs ~37 GB free in `models/basalt/qwen4-nvfp4` when the pack is absent.
+
 ### Qwen4 / Strata 0.2.27
 
 Strata 0.2.27 (2026-12-04) is published as `ghcr.io/niko1221/strata:0.2.27-cuda13`; it keeps the `strata-q4-lite 0.1.74` engine and adds the Qwen4 GGUF MTP setup and CPU vision fixes. It runs the same Unsloth UD-Q4_K_XL file as the llama.cpp profile. Qwen4 is a model option in the single Strata engine (`LLM_MODEL=qwen4`), not a separate installer.
@@ -320,6 +349,7 @@ This directory is deliberately pinned to the RTX 5060 Ti: it builds CUDA code on
 - `./up.sh` with no changes: **under a second** (configuration signature match)
 - Project Maya: the first install also builds the image (20–40 minutes); the model loaded in **39 seconds** here from container start to `/health`.
 - SGLang/Qwen4: the first start downloads the ~44 GB checkpoint, then compiles FlashInfer/TileLang kernels for `sm_120` (several minutes; cached under `/data/sglang`). With the checkpoint cached, weight loading takes **77–79 seconds** and `/health` follows after the KV pool and autotune. The container uses about **42 GiB** of host RAM (19 GB PLE + 17 GB expert store + runtime) and the GPU sits at about **14.2 of 16.3 GB** with the 768K pool (15.7 GB at 1M).
+- Basalt/Qwen4: the first install builds the local image once from the pinned release archive (a minute or two after the base image pull); the model pack is a host bind mount. Native engine load is about **13 seconds** from page cache (31 GiB). The 512K profile uses ~15.2 GiB of VRAM and ~24 GiB RAM before parked conversations; each parked 512K conversation is ~3.7 GiB.
 - llama.cpp/Qwen4: with the GGUF in page cache, the container reaches `/health` in **about 3 seconds**; the first start reads 36 GiB from disk and takes correspondingly longer. There is no compile step. The container uses about **3 GiB** of anonymous RSS (the 36 GiB GGUF is mmap'd page cache) and about **15.05 of 16.31 GB** of VRAM at 640K/Q8.
 - Strata/Qwen4: the first start prepares `trunk40.gguf`, `mtp-rt` and the pack (allowed up to 1800 s). With those present, the 512K/1 profile loads in about **15 seconds**; the service still re-validates the 36 GB of Unsloth shards (about 2 minutes) because the model folder is user-supplied.
 
@@ -334,4 +364,5 @@ This directory is deliberately pinned to the RTX 5060 Ti: it builds CUDA code on
 - Project Maya at 32K with Maya-XS uses about 43.7 GiB of RAM (a 40.42 GB pinned expert tier) and 15.2 of 16.3 GB of VRAM.
 - llama.cpp Qwen4 occupies about **36 GiB** on disk under `models/qwen4` (two GGUF shards) and **15.05 of 16.31 GB** of VRAM at 640K/Q8; the 768K/Q4 profile uses about **14.7 GB**. The GGUF is mapped from page cache, so the 52 GB host can hold it without a 36 GiB anonymous allocation.
 - Strata Qwen4 uses the same **36 GiB** of shards under `models/qwen4`, plus about **25 GB** of prepared files (`trunk40.gguf`, `mtp-rt`, pack) and a **16 GiB** conversation cache. The first install needs about **62 GB** free if the GGUF is not already present. The Docker volume holds the pack and state; `down.sh --delete-data` never removes the host model folder.
+- Basalt Qwen4 uses the **32 GiB** NVFP4 pack under `models/basalt/qwen4-nvfp4` (host bind mount, read-only) and a small local Docker image; the first install needs about **37 GB** free if the pack is absent. The `llm-server-<hardware>-basalt-basalt-data` volume holds only engine logs/cache; `down.sh --delete-data` never removes the host model folder.
 - Without the 41 GiB resident cap, Strata page-locks all Qwen3.8 experts on every start, which took 10–15 minutes here and could exceed its load timeout. The cap does not apply to DeepSeek, Qwen4 or Project Maya.

@@ -29,7 +29,10 @@ LLM_PLE, LLM_QSA_PACK_FP8,
 LLM_PAGED_DISK, LLM_SGLANG_IMAGE, LLM_MAYA_ARENA_LOCK, LLM_MAYA_BUILD_JOBS,
 LLM_MAYA_ARCHS, LLM_LLAMACPP_IMAGE, LLM_THREADS, LLM_MOE_CACHE_MIB,
 LLM_BATCH, LLM_UBATCH, LLM_LOAD_MODE, LLM_LAZY_MODE, LLM_FLASH_ATTN, LLM_ALIAS,
-LLM_CONVERSATION_CACHE_MIB, LLM_EFFORT.
+LLM_CONVERSATION_CACHE_MIB, LLM_CONVERSATION_CACHE_SLOTS, LLM_EFFORT,
+LLM_PLE, LLM_DRAFTER, LLM_SPEC, LLM_TEMPERATURE, LLM_TOP_P, LLM_TOP_K,
+LLM_MIN_P, LLM_PRESENCE_PENALTY, LLM_REPETITION_PENALTY,
+LLM_BASALT_IMAGE, LLM_BASALT_BASE_IMAGE, LLM_BASALT_REBUILD_IMAGE.
 EOF
 }
 
@@ -158,6 +161,9 @@ else
                     ;;
                 sglang)
                     engine_labels+=("sglang - SGLang: Qwen4-35B-A3B NVFP4 (768K context, vision/video, 5 slots; experimental)")
+                    ;;
+                basalt)
+                    engine_labels+=("basalt - Basalt: Qwen4-35B-A3B NVFP4 (512K context, vision, 3 slots + conversation cache)")
                     ;;
                 llama_cpp)
                     engine_labels+=("llama_cpp - llama.cpp: Qwen4-35B-A3B UD-Q4_K_XL (text-only, 640K context, fastest)")

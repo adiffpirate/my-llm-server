@@ -14,6 +14,7 @@ setup/
     hardware.conf             GPU match rule
     strata/run.sh             Strata + Qwen3.8-Flash-Next / DeepSeek / Qwen4-35B-A3B
     sglang/run.sh             SGLang + Qwen4-35B-A3B (768K context, vision/video)
+    basalt/run.sh             Basalt + Qwen4-35B-A3B NVFP4 (512K, vision, slots + conversation cache)
     llama_cpp/run.sh          llama.cpp + Qwen4-35B-A3B UD-Q4_K_XL (text-only, 640K)
     maya/run.sh               Project Maya + GLM-5.3-Flash
   rtx_4050/
@@ -33,6 +34,8 @@ models/                       llama.cpp and Strata Qwen4 GGUF files (gitignored)
 
 The Project Maya engine has no published image: its first install clones the pinned release and builds a CUDA 13 image for this card (`sm_120`), which takes roughly 20–40 minutes on a 16-core host. Later installs reuse the image.
 
+Basalt also builds a local image on its first install: it downloads the pinned v0.10.0 Linux x64 release archive (~100 MB), copies the prebuilt engine into a CUDA 13 runtime image and installs its small Python server environment. That takes a minute or two and needs network access; later installs reuse `basalt-5060ti:0.10.0-cuda13`.
+
 Hardware support lives in `setup/<hardware>/hardware.conf`. Run `./up.sh --list` to see which setups match the GPUs in the current machine.
 
 The first `up.sh` run installs rootless prerequisites (`uidmap`, `slirp4netns`, `fuse-overlayfs`), creates the rootless Docker user service, configures the NVIDIA runtime for rootless mode, and enables user lingering. These steps may prompt for `sudo`.
@@ -50,7 +53,7 @@ The first `up.sh` run installs rootless prerequisites (`uidmap`, `slirp4netns`, 
 ./down.sh --model --delete-data --yes  # also delete the model's Docker volume
 ```
 
-`--delete-data` removes the Docker volumes that hold the selected data: `llm-server-*-strata-data` (Strata and Project Maya) and `llm-server-*-sglang-data` for the model, and `llm-server-openwebui-data` / `llm-server-openwebui-static` for OpenWebUI. It asks once; `--yes` skips the question (required without a terminal). The llama.cpp and Strata Qwen4 files under `models/` are host bind mounts and are never deleted.
+`--delete-data` removes the Docker volumes that hold the selected data: `llm-server-*-strata-data` (Strata and Project Maya), `llm-server-*-sglang-data` and `llm-server-*-basalt-data` for the model, and `llm-server-openwebui-data` / `llm-server-openwebui-static` for OpenWebUI. It asks once; `--yes` skips the question (required without a terminal). The llama.cpp, Strata Qwen4 and Basalt Qwen4 files under `models/` are host bind mounts and are never deleted.
 
 Interactive `up.sh` asks about OpenWebUI right after the model selection. The answer defaults to **no**, because OpenWebUI uses about 1 GB of RAM, which matters on memory-tight profiles. If it is already running and you answer no, it is stopped before the model loads.
 
@@ -66,6 +69,9 @@ LLM_ENGINE=maya LLM_CONTEXT=64k ./up.sh            # more context on the Maya pr
 LLM_ENGINE=sglang ./up.sh                          # SGLang + Qwen4-35B-A3B NVFP4 (768K context)
 LLM_ENGINE=sglang LLM_PARALLEL=5 ./up.sh           # five concurrent slots (default)
 LLM_ENGINE=sglang LLM_CONTEXT=256k ./up.sh         # smaller context, more resident experts
+LLM_ENGINE=basalt ./up.sh                          # Basalt + Qwen4-35B-A3B NVFP4 (512K, vision, 1 slot + cache)
+LLM_ENGINE=basalt LLM_MODEL=qwen4-1m ./up.sh       # 3x1M profile (1M context, 3 parked conversations; slower)
+LLM_ENGINE=basalt LLM_CONTEXT=1m LLM_CONVERSATION_CACHE_MIB=24576 ./up.sh   # override context/cache on either profile
 LLM_ENGINE=strata LLM_MODEL=qwen4 ./up.sh          # Strata + Qwen4 UD-Q4_K_XL (512K/1, xhigh effort, MTP, CPU vision, 16 GiB cache)
 LLM_ENGINE=strata LLM_MODEL=qwen4 LLM_EFFORT=high ./up.sh   # reproduce the high-effort benchmark numbers
 LLM_ENGINE=llama_cpp ./up.sh                       # llama.cpp + Qwen4 UD-Q4_K_XL (text-only, 640K)
@@ -83,7 +89,7 @@ LLM_POOL_WORKERS=8 ./up.sh              # Qwen: fastest short/medium prompts (de
 
 Defaults such as model, context, KV mode, picture setting, parallel requests and resident budget are set per engine in `setup/<hardware>/<engine>/run.sh`; the environment variables above override them. Qwen defaults to 256K, one slot, and pictures on with the reader on the CPU; `LLM_PARALLEL=2` automatically uses **128K per slot**, because two 256K slots do not fit this 16 GB card. DeepSeek defaults to 3 conversations and pictures off. `auto` or `0` means one at a time.
 
-If more than one GPU/hardware combination matches, `up.sh` asks which one to use. Each engine's `run.sh` then asks for the model unless `LLM_MODEL` is set. When a hardware profile has Strata, SGLang, llama.cpp and Maya, the engine menu defaults to **strata** (Qwen3.8-Flash-Next, DeepSeek and Qwen4) and lists **sglang** (Qwen4 NVFP4, 768K), **llama_cpp** (Qwen4 text-only fallback, 640K) and **maya** as opt-in paths. Inside `strata`, the model menu also offers `qwen4` (`LLM_MODEL=qwen4`, `qwen4-35b-a3b`, `ud-q4_k_xl` or `qwen4-ud-q4_k_xl`).
+If more than one GPU/hardware combination matches, `up.sh` asks which one to use. Each engine's `run.sh` then asks for the model unless `LLM_MODEL` is set. When a hardware profile has Strata, SGLang, Basalt, llama.cpp and Maya, the engine menu defaults to **strata** (Qwen3.8-Flash-Next, DeepSeek and Qwen4) and lists **sglang** (Qwen4 NVFP4, 768K), **basalt** (Qwen4 NVFP4, 512K, slots + conversation cache), **llama_cpp** (Qwen4 text-only fallback, 640K) and **maya** as opt-in paths. Inside `strata`, the model menu also offers `qwen4` (`LLM_MODEL=qwen4`, `qwen4-35b-a3b`, `ud-q4_k_xl` or `qwen4-ud-q4_k_xl`); `basalt` accepts the default 512K aliases `qwen4`, `qwen4-35b-a3b`, `qwen4-nvfp4`, `nvfp4`, `qwen4-35b-a3b-nvfp4`, `512k`, `qwen4-512k`, and the **3x1M** profile aliases `qwen4-1m`, `qwen4-35b-a3b-1m`, `qwen4-nvfp4-1m`, `nvfp4-1m`, `1m`, `3x1m`, `qwen4-3x1m`, `qwen4-35b-a3b-3x1m`.
 
 `up.sh` is safe to rerun. Each service stores a configuration signature; when the selected model, context, KV mode, parallel setting, ports, GPU and secrets are unchanged and the unit is already active, `up.sh` returns in seconds without touching the running service. Anything that differs triggers a reinstall. Use `LLM_FORCE_REINSTALL=1 ./up.sh` to force one.
 
@@ -138,6 +144,7 @@ ghcr.io/ggml-org/llama.cpp@sha256:e401af28fa80f68225d6190cec7e7d4c2743bb14cbfa0e
                                               llama.cpp build 12977 (Qwen4, 5060 Ti)
 ghcr.io/open-webui/open-webui:v0.13.0         OpenWebUI
 project-maya-5060ti:1.1.54-cuda13             Project Maya (built locally from v1.1.54)
+basalt-5060ti:0.10.0-cuda13                   Basalt (built locally from release v0.10.0 on nvidia/cuda:13.0.2-runtime-ubuntu24.04)
 ```
 
 All Strata models use the official **0.2.27** image: engine **0.1.73** for Qwen3.8/DeepSeek and `q4_lite 0.1.74` for Qwen4. The CUDA 12 fallback is `0.2.27-cuda12` (published and selected automatically for driver 575–579). The DeepSeek engine package is separate and is fetched on its first launch.
@@ -153,11 +160,7 @@ SGLang cannot run Qwen4's vision tower on the CPU in this image. Its encoder-dis
 - API key: `~/.config/llm-server/api-key`
 - Backend alias used by OpenWebUI: `http://llm-model:8080/v1`
 
-Both listeners bind to `0.0.0.0` by default. To restrict the API to localhost:
-
-```bash
-LLM_BIND_ADDR=127.0.0.1 ./up.sh
-```
+Both listeners bind to `0.0.0.0` by default. Model servers must stay LAN-bound (`0.0.0.0` or a LAN address; never loopback only — see `AGENTS.md`).
 
 The model API requires the generated key. OpenWebUI is LAN-wide; create its admin account immediately, and do not expose it directly to the internet without TLS and a reverse proxy.
 
@@ -176,6 +179,7 @@ Model data:
 
 - Strata (Qwen3.8/DeepSeek/Qwen4): Docker volume `llm-server-<hardware>-strata-strata-data`; Qwen4 also writes its prepared `trunk40.gguf`, `mtp-rt` and pack under `<repo>/models/qwen4` (host bind mount)
 - SGLang: Docker volume `llm-server-<hardware>-<engine>-sglang-data` (HF checkpoint and SGLang caches)
+- Basalt: Docker volume `llm-server-<hardware>-basalt-basalt-data` (engine logs and cache) and `<repo>/models/basalt/qwen4-nvfp4` (host bind mount, read-only)
 - Project Maya: Docker volume `llm-server-<hardware>-maya-strata-data` (model, pack, run config and log)
 - llama.cpp: `<repo>/models`
 - OpenWebUI: Docker volumes `llm-server-openwebui-data` and `llm-server-openwebui-static`
@@ -184,8 +188,8 @@ Model data:
 
 - Both the Docker daemon and the containers run rootless under the current user.
 - Containers have `cap_drop: ALL`, `no-new-privileges`, a read-only root filesystem, sized tmpfs mounts, a PID limit, private IPC, and no Docker socket.
-- The model container gets only its data/model volume and the GPU device access injected by the NVIDIA runtime. Strata and Maya write to their named volumes; the Strata Qwen4 model option also mounts `models/qwen4` read-write because it prepares `trunk40.gguf` and `mtp-rt` beside the shards; llama.cpp mounts `<repo>/models` read-only. OpenWebUI writes to its own named volume. No container can write to the rest of the repository or the host home directory.
-- The service units are user units, not system/root units. llama.cpp's model files are mounted read-only; the Strata Qwen4 model folder is the only writable host bind mount.
+- The model container gets only its data/model volume and the GPU device access injected by the NVIDIA runtime. Strata and Maya write to their named volumes; the Strata Qwen4 model option also mounts `models/qwen4` read-write because it prepares `trunk40.gguf` and `mtp-rt` beside the shards; llama.cpp and Basalt mount their model folders read-only; Basalt also mounts its generated config read-only and writes only its named data volume. OpenWebUI writes to its own named volume. No container can write to the rest of the repository or the host home directory.
+- The service units are user units, not system/root units. llama.cpp's model files and Basalt's model/config are mounted read-only; the Strata Qwen4 model folder is the only writable host bind mount.
 - Containers have outbound internet access, as required for model downloads and OpenWebUI features.
 - Rootless mode limits the blast radius of a container escape: container root maps to the unprivileged host user.
 
@@ -227,6 +231,22 @@ The first install downloads about **44 GB** of weights and needs roughly **60 GB
 On the reference host the 768K pool profiles as **786,432 tokens** at `LLM_MEM_FRACTION=0.90`; five short requests finish together in about **7.4 s**; a ~25K-token prompt processes at about **570 tok/s** and generates at about **12 tok/s** (MTP off); a **750K-token prompt** processed at **624 tok/s** and generated at **15.8 tok/s** without OOM; image and video requests work. A 1M-token prefill with a 1,005,248-token pool reaches ~880K tokens and then OOMs in SGLang's full-prefix QSA pack. `LLM_MTP=on` profiles about 537K tokens with vision and five slots, so the installer selects 512K for that profile; `LLM_MTP=dflash2` profiles about 297K.
 
 On the same 474,586-token prompt with 128 generated tokens, MTP off measured **636.5 tok/s PP / 12.4 tok/s TG** and MTP on measured **571.7 tok/s PP / 13.3 tok/s TG**: MTP loses ~10% prefill for ~7% decode, so total wall time is worse at very long prompts. See `setup/rtx_5060_ti/README.md` for the full measurement table.
+
+### Qwen4 / Basalt 0.10.0
+
+`LLM_ENGINE=basalt` builds a local image from the pinned Basalt **0.10.0** Linux x64 release archive and serves **Qwen4-35B-A3B** from the `jesdga/Qwen4-35B-A3B-Basalt` **NVFP4** pack (`Qwen4-35B-A3B-NVFP4.basalt`, 32 GiB, SHA-256 `09bc931b…3d07c0`). Basalt is a Blackwell-native engine: it keeps Qwen4's 17 GiB of experts in host RAM, caches a dynamic share in VRAM, and uses the sparse QSA attention path with its own DFlash2 drafter, tools, reasoning effort and vision (dynamic image encoder). The model pack is a read-only host bind mount under `models/basalt/qwen4-nvfp4`; engine logs and cache live in the `llm-server-<hardware>-basalt-basalt-data` volume.
+
+Profile defaults:
+
+- **512K context** (`LLM_CONTEXT=512k`) with **NVFP4 KV** (`LLM_KV=nvfp4`). On this 16 GB card `--kv nvfp4` is required for 1M; at 512K the elastic KV ceiling is 524,288 tokens at one slot and 1,572,864 tokens with three slots (exactly 3 × 512K). Five simultaneous 512K active slots cannot fit VRAM (they need 2.5M tokens).
+- **Vision and video** (`LLM_VISION=on` -> `dynamic`): Qwen4 reads images and video (`input_modalities: text,image,video`); the image contains FFmpeg 6 runtime libraries, and a short test MP4 was described correctly (1.2 s).
+- **One active slot plus conversation cache** (`LLM_PARALLEL=1`, `LLM_CONVERSATION_CACHE_MIB=24576`, `LLM_CONVERSATION_CACHE_SLOTS=5`). The host is dedicated to this model, so the 24 GiB cache budget uses otherwise-idle RAM: agents take turns at full engine speed while the others park in RAM (three 512K conversations = ~11.2 GiB; five = ~18.9 GiB, zero evictions; three 1M conversations = ~21 GiB). `LLM_PARALLEL=3` fits the KV ceiling but is slower for 3 agents at 512K (486.5 s vs 308.3 s wall, 84–107 vs 196–245 tok/s per-agent TG); `LLM_PARALLEL=5` is accepted but the KV pool can only back about three full 512K conversations at once.
+- **6 CPU expert workers** (`LLM_POOL_WORKERS=6`): 6 matched 8 workers' decode speed in paired tests while using ~22% fewer CPU core-seconds/token, and prefill is GPU-bound and unchanged; fewer than 6 workers can stall the GPU on CPU-computed experts, and 8 beat the engine's default 15 at 512K (104 vs 74 tok/s). `LLM_PLE=direct` (the 10.7 GiB n-gram table stays on SSD; `ram` uses host RAM for it), DFlash2 drafter (`LLM_DRAFTER=dflash2`, `LLM_SPEC=8`; `LLM_MTP=off` sets spec 0), vision on (`LLM_VISION=on` -> dynamic, `off` disables images), reasoning effort **`xhigh`** (`LLM_EFFORT`; current default while the OpenCode DeepSWE `hardest10` all-efforts suite runs), alias `qwen4-35b-a3b` (`LLM_ALIAS`).
+- **Sampling defaults:** `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0` (overridable with `LLM_TEMPERATURE`, `LLM_TOP_P`, `LLM_TOP_K`, `LLM_MIN_P`, `LLM_PRESENCE_PENALTY`, `LLM_REPETITION_PENALTY`). The benchmark table below was measured with `LLM_EFFORT=high`; the current default is `xhigh` pending the OpenCode DeepSWE `hardest10` all-efforts run. The benchmark tool and `max_tokens` ≥50% context rule are in `.opencode/skills/new-model-engine/references/effort-calibration.md`.
+- **3x1M profile:** `LLM_MODEL=qwen4-1m` (or `qwen4-35b-a3b-1m`, `qwen4-nvfp4-1m`, `nvfp4-1m`, `1m`, `3x1m`, `qwen4-3x1m`, `qwen4-35b-a3b-3x1m`) selects 1M context, 24 GiB cache and **3 parked slots** (three 1M conversations = ~21.5 GiB). It uses the same one-active-slot/cache design; measured 3-agent 1M ladder **688.0 s wall, 71.3% cache, 171–245 tok/s per-agent TG** (512K is 308.3 s at 196–245 tok/s). Five 1M agents do not fit 52 GB RAM. `LLM_MODEL=qwen4` and its aliases keep the 512K default.
+- `LLM_MODEL` accepts the aliases above; the default profile is `qwen4-nvfp4` (512K). `LLM_MODEL_PATH=/path/to/pack.basalt` mounts a custom `.basalt` pack instead (its directory is mounted read-only at `/models`). `LLM_EXPERT_CACHE`, `LLM_VRAM_RESERVE_MIB`, `LLM_CONVERSATION_CACHE_SLOTS`, `LLM_BASALT_IMAGE`, `LLM_BASALT_BASE_IMAGE` and `LLM_BASALT_REBUILD_IMAGE=1` override the remaining knobs.
+
+The pack is 34.4 GB and the first install requires about 37 GB free in `models/basalt/qwen4-nvfp4` plus the local image build; the image is built from `nvidia/cuda:13.0.2-runtime-ubuntu24.04` once and reused. Baseline (`--kv nvfp4`, 512K, vision; table measured with pool-workers 8, default now 6) measures **~8,100 tok/s prefill** and **~102–104 tok/s decode** on a 508K-token prompt. The full 3-agent 512K `bench.py` ladder at `LLM_PARALLEL=1` + cache took **308.3 s wall, 68.7% cache reuse and 196–245 tok/s per-agent TG**; the 5-agent ladder took **549.6 s wall, 68.7% cache and 222–239 tok/s per-agent TG** (55/55 OK). At 1M context the 3-agent ladder took **688.0 s wall, 71.3% cache and 171–245 tok/s per-agent TG** (39/39 OK; 21.5 GiB for three parked 1M conversations); a single 1M request prefilled 1,032,243 tokens at **6,213 tok/s** and decoded at **49.8 tok/s**. **512K is the speed/five-agent profile; 1M is the three-agent capacity profile.** Full tables are in `setup/rtx_5060_ti/README.md`.
 
 ### Qwen4 / Strata 0.2.27
 
