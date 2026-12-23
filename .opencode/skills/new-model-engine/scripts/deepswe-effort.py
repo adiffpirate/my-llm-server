@@ -16,12 +16,12 @@ verifier remains `no-network`.  Results are for local model/effort calibration,
 not official leaderboard submission.
 
 Defaults: OpenCode v2 agent, no step cap, DeepSWE 3 h task timeout
-(--timeout 0), max_tokens = half of context, and concurrency auto-detected
-from the server's /metrics `engine.conversation_cache_slots` (5 for the
-512K Basalt profile, 3 for the 3x1M profile).
+(--timeout 0), max_tokens = half of context, concurrency 2, and the 4-task
+hard suite (`hardest4`; `--concurrency 0` auto-detects from the server's
+/metrics `engine.conversation_cache_slots`).
 
 Usage:
-  python3 scripts/deepswe-effort.py --suite hardest3 --efforts none,low,high,xhigh
+  python3 scripts/deepswe-effort.py --suite hardest4 --efforts none,low,high,xhigh
   python3 scripts/deepswe-effort.py --tasks abs-module-cache-flags --efforts high
 """
 from __future__ import annotations
@@ -56,6 +56,12 @@ PIER_SPEC = "datacurve-pier"
 # Hardest 3 by lowest pass rate in the public DeepSWE v1.1 heatmap
 # (https://deepswe.datacurve.ai/artifacts/v1.1/heatmap.json, 8 configs).
 SUITES: dict[str, list[str]] = {
+    "hardest4": [
+        "gql-incremental-graphql-delivery",           # 1/76
+        "obsidian-linter-auto-table-of-contents",     # 1/76
+        "bandit-structured-nosec-directives",         # 1/75
+        "updo-policy-alerting",                       # 3/75
+    ],
     "hardest3": [
         "gql-incremental-graphql-delivery",           # 1/76
         "obsidian-linter-auto-table-of-contents",     # 1/76
@@ -779,8 +785,8 @@ def print_summary(rows: list[dict]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--suite", default="hardest3",
-                    help=f"task preset (default hardest3): {', '.join(SUITES)}")
+    ap.add_argument("--suite", default="hardest4",
+                    help=f"task preset (default hardest4): {', '.join(SUITES)}")
     ap.add_argument("--tasks", help="comma-separated DeepSWE task IDs (overrides --suite)")
     ap.add_argument("--limit", type=int, default=0, help="first N selected tasks (0=all)")
     ap.add_argument("--efforts", default="none,low,high,xhigh",

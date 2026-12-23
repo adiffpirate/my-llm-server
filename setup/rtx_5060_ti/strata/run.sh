@@ -5,6 +5,8 @@
 #   - Qwen3.8-Flash-Next (IQ3_S and smaller quants)
 #   - DeepSeek-V4.1-Flash 1017 (IST-DAS 1.75/2.00/2.25 bpw)
 #   - Qwen4-35B-A3B UD-Q4_K_XL (Unsloth GGUF, MTP, CPU vision)
+#   - Mistral 5 Nano (NemoChonk-Nano-95B-A7B) native Strata .strata pack
+#     (Ultra 4.25-bit 512K MTP off default / Compact 3+2-bit 384K MTP+spec greedy)
 #
 # Qwen4 uses the same host model folder as the llama.cpp profile
 # (models/qwen4). Strata prepares trunk40.gguf, the MTP runtime and the pack
@@ -54,6 +56,7 @@ MMPROJ_FILE="mmproj-BF16.gguf"
 TRUNK_FILE="trunk40.gguf"
 MTP_DIR="mtp-rt"
 MODEL_ALIAS="${LLM_ALIAS:-qwen4-35b-a3b-ud-q4_k_xl}"
+PRESET=""
 CONVERSATION_CACHE_MIB="${LLM_CONVERSATION_CACHE_MIB:-16384}"
 
 # 256K with 4-bit values is the largest text-only context that fits this
@@ -118,8 +121,8 @@ case "$PREFILL" in
     *) ((PREFILL >= 128)) || die "LLM_PREFILL must be at least 128 tokens." ;;
 esac
 case "$KV" in
-    int8|q4_0|k8v4|fp16) ;;
-    *) die "LLM_KV must be int8, q4_0, k8v4 or fp16." ;;
+    int8|q4_0|k8v4|fp16|bf16|q8_0) ;;
+    *) die "LLM_KV must be int8, q4_0, k8v4, fp16, bf16 or q8_0." ;;
 esac
 [[ "$RESIDENT_BUDGET_GIB" =~ ^[0-9]+$ ]] || \
     die "LLM_RESIDENT_BUDGET_GIB must be a whole number of GiB."
@@ -139,6 +142,9 @@ case "$EFFORT" in
     ""|off|low|high|xhigh) ;;
     *) die "LLM_EFFORT must be off, low, high or xhigh." ;;
 esac
+# NemoChonk default sampling temperature (run-config sampling.temperature).
+# The Mistral card recommends 1.0; greedy (0) enables DMTP5 speculative decode.
+SAMPLING_TEMPERATURE="${LLM_SAMPLING_TEMPERATURE:-}"
 UNIT="llm-server-${HARDWARE}-${ENGINE}.service"
 PROJECT="$(printf '%s' "llm-server-${HARDWARE}-${ENGINE}" | tr '[:upper:]_' '[:lower:]-')"
 CONTAINER="${PROJECT}-model"
@@ -146,13 +152,16 @@ VOLUME="${PROJECT}-strata-data"
 SERVICE_DIR="$SERVICE_CONFIG/$UNIT"
 
 models=(IQ3_S IQ3_XXS IQ2_XS Q2_0 IQ1_M \
-    IST-DAS-1.75bpw IST-DAS-2.00bpw IST-DAS-2.25bpw UD-Q4_K_XL)
+    IST-DAS-1.75bpw IST-DAS-2.00bpw IST-DAS-2.25bpw UD-Q4_K_XL \
+    Ultra Compact)
 families=(qwen qwen qwen qwen coder \
-    deepseek41 deepseek41 deepseek41 qwen4-35b-a3b)
+    deepseek41 deepseek41 deepseek41 qwen4-35b-a3b \
+    nemochonk nemochonk)
 # Strata downloads the GGUF shards, writes a prepared pack, and fetches the
 # draft layer. These are observed/estimated free-space needs, with headroom.
 # The Qwen4 entry is a display figure; its own host-file check below is exact.
-disk_gb=(140 130 120 118 105 239 257 274 64)
+# NemoChonk Ultra downloads ~50.7 GB pack + 1.7 GB Vision + 1.1 GB DMTP5.
+disk_gb=(140 130 120 118 105 239 257 274 64 55 45)
 labels=(
     "IQ3_S - Qwen3.8-Flash-Next, best quality (~55 GB model memory, ~140 GB disk)"
     "IQ3_XXS - Qwen3.8-Flash-Next, great quality (~47 GB model memory, ~130 GB disk)"
@@ -163,6 +172,8 @@ labels=(
     "2.00bpw - DeepSeek V4.1 Flash, IST-DAS (recommended, ~257 GB disk, 40 GB RAM)"
     "2.25bpw - DeepSeek V4.1 Flash, IST-DAS (best quality, ~274 GB disk, 44 GB RAM)"
     "UD-Q4_K_XL - Qwen4-35B-A3B, 512K/1, xhigh effort, MTP, CPU vision, 16 GiB cache (~36 GB GGUF + 25 GB prepared)"
+    "Ultra - Mistral 5 Nano (NemoChonk 95B-A7B), 4.25-bit .strata, 512K, CPU vision, MTP off (~54 GB disk)"
+    "Compact - Mistral 5 Nano (NemoChonk 95B-A7B), 3/2-bit .strata, 384K, MTP+spec, greedy, CPU vision (~41 GB disk)"
 )
 
 selected=-1
@@ -171,6 +182,8 @@ if [[ -n "${LLM_MODEL:-}" ]]; then
     case "$wanted" in
         coder) wanted=iq1_m ;;
         qwen4|qwen4-35b-a3b|ud-q4_k_xl|qwen4-ud-q4_k_xl) wanted=ud-q4_k_xl ;;
+        mistral|mistral5|mistral5-nano|mistral-5-nano|mistral-5-nano-preview|mistral5-nano-preview|nemochonk|nemochonk-nano|nemochonk-ultra|nemo|ultra) wanted=ultra ;;
+        nemochonk-compact|compact) wanted=compact ;;
         deepseek|deepseek41|deepseek-v4.1-flash|dsv41) wanted=ist-das-2.00bpw ;;
         1.75bpw|1.75) wanted=ist-das-1.75bpw ;;
         2.00bpw|2.00|2bpw) wanted=ist-das-2.00bpw ;;
@@ -188,8 +201,10 @@ MODEL_FAMILY="${families[$selected]}"
 NEED_GB="${disk_gb[$selected]}"
 IS_DEEPSEEK=0
 IS_QWEN4=0
+IS_NEMOCHONK=0
 [[ "$MODEL_FAMILY" == "deepseek41" ]] && IS_DEEPSEEK=1
 [[ "$MODEL_FAMILY" == "qwen4-35b-a3b" ]] && IS_QWEN4=1
+[[ "$MODEL_FAMILY" == "nemochonk" ]] && IS_NEMOCHONK=1
 
 parse_tokens() {
     local value="${1,,}" number
@@ -322,10 +337,105 @@ elif ((IS_DEEPSEEK)); then
     [[ -z "$PREFILL" ]] || warn "LLM_PREFILL only applies to Qwen; ignoring it for $MODEL_SIZE."
     [[ -z "${LLM_CONVERSATION_CACHE_MIB:-}" ]] || warn "LLM_CONVERSATION_CACHE_MIB only applies to Qwen4; ignoring it for $MODEL_SIZE."
     [[ -z "${LLM_EFFORT:-}" ]] || warn "LLM_EFFORT only applies to Qwen4; ignoring it for $MODEL_SIZE."
+elif ((IS_NEMOCHONK)); then
+    # Mistral 5 Nano (NemoChonk-Nano-95B-A7B) via Strata's own .strata packs
+    # (ncx runtime). On this 16 GB card the picture reader stays on the CPU
+    # (the engine's <24 GB rule). The ncx runtime reads its KV format from
+    # NCX_KV_TYPE; q8_0 fits 512K and 1M with the Ultra pack in VRAM + RAM.
+    [[ -n "$VISION" ]] || VISION=cpu
+    case "$VISION" in
+        cpu|gpu|on|off) ;;
+        *) die "LLM_VISION must be off, on, cpu or gpu for Mistral 5 Nano." ;;
+    esac
+    if ((KV_EXPLICIT == 0)); then
+        KV=q8_0
+    fi
+    case "$KV" in
+        bf16|q8_0|q4_0) ;;
+        *) die "LLM_KV must be bf16, q8_0 or q4_0 for Mistral 5 Nano (NemoChonk)." ;;
+    esac
+    if ((CONTEXT_EXPLICIT == 0)); then
+        if [[ "$MODEL_SIZE" == "Compact" ]]; then
+            CONTEXT=384k
+        else
+            CONTEXT=512k
+        fi
+    fi
+    CONTEXT_TOKENS="$(parse_tokens "$CONTEXT")"
+    ((CONTEXT_TOKENS >= 32768)) || die "LLM_CONTEXT must be at least 32K."
+    ((CONTEXT_TOKENS <= 1048576)) || \
+        die "LLM_CONTEXT must be at most 1M (1048576) for Mistral 5 Nano."
+    CONTEXT="$CONTEXT_TOKENS"
+    # Compact defaults to MTP on with forced speculative decode (--spec 1) and
+    # greedy default sampling (temperature 0), because the engine auto-disables
+    # DMTP5 below 40% VRAM experts and drafts greedy requests only. Ultra keeps
+    # MTP off by default: without greedy sampling the 0.35 GiB shard is idle.
+    if [[ -z "$MTP" || "$MTP" == "auto" ]]; then
+        if [[ "$MODEL_SIZE" == "Compact" ]]; then
+            MTP=on
+        else
+            MTP=off
+        fi
+    fi
+    case "$MTP" in
+        on) DRAFTING=mtp ;;
+        off) DRAFTING=off ;;
+        *) die "LLM_MTP must be on, off or auto for Mistral 5 Nano." ;;
+    esac
+    case "$PARALLEL" in
+        ""|auto|0) PARALLEL=1 ;;
+    esac
+    if [[ ! "$PARALLEL" =~ ^[0-9]+$ ]] || ((PARALLEL != 1)); then
+        die "LLM_PARALLEL must remain 1 for Mistral 5 Nano; strata-nemochonk answers one request at a time."
+    fi
+    [[ -n "$EFFORT" ]] || EFFORT=high
+    if [[ "$MODEL_SIZE" == "Compact" && -z "$SAMPLING_TEMPERATURE" ]]; then
+        SAMPLING_TEMPERATURE=0
+    fi
+    if [[ -n "$SAMPLING_TEMPERATURE" ]]; then
+        [[ "$SAMPLING_TEMPERATURE" =~ ^[0-9]+([.][0-9]+)?$ ]] || \
+            die "LLM_SAMPLING_TEMPERATURE must be a non-negative number (e.g. 0 or 1.0)."
+    fi
+    STRATA_EXTRA="${LLM_STRATA_SET:-}"
+    if [[ "$MODEL_SIZE" == "Compact" && "$MTP" == "on" && " ${STRATA_EXTRA} " != *" spec="* ]]; then
+        STRATA_EXTRA="${STRATA_EXTRA:+$STRATA_EXTRA }spec=1"
+    fi
+    STRATA_SET_VALUE="$STRATA_EXTRA"
+    CACHE_SETTING=""
+    if [[ -n "${LLM_CONVERSATION_CACHE_MIB:-}" ]]; then
+        CACHE_SETTING="$CONVERSATION_CACHE_MIB"
+    elif [[ "$MODEL_SIZE" == "Compact" ]]; then
+        CACHE_SETTING=14336
+    fi
+    if [[ -n "$CACHE_SETTING" ]]; then
+        case "$CACHE_SETTING" in
+            ""|*[!0-9]*) die "LLM_CONVERSATION_CACHE_MIB must be a whole number of MiB (0 disables)." ;;
+        esac
+        STRATA_SET_VALUE="${STRATA_SET_VALUE:+$STRATA_SET_VALUE }conversation-cache-mib=$CACHE_SETTING"
+    fi
+    # Strata merges --set values (cache, NCX_* env, spec) into the saved preset.
+    # Give each extra-setting combination its own preset so clearing
+    # LLM_CONVERSATION_CACHE_MIB / LLM_STRATA_SET / sampling cannot leave stale
+    # values. Strata truncates preset names at 48 characters, so keep Compact's
+    # base (40 chars) + dash + 6-char hash inside that limit.
+    PRESET_KEY="$STRATA_SET_VALUE"
+    [[ -z "$SAMPLING_TEMPERATURE" ]] || PRESET_KEY+=" sampling_temperature=$SAMPLING_TEMPERATURE"
+    SET_SUFFIX="$(printf '%s' "$PRESET_KEY" | sha256sum | cut -c1-6)"
+    PRESET="nemochonk-${MODEL_SIZE,,}-${CONTEXT_TOKENS}-mtp-${MTP}-vis-${VISION}-${SET_SUFFIX}"
+    [[ -z "$POOL_WORKERS" ]] || warn "LLM_POOL_WORKERS only applies to Qwen3.8/DeepSeek; ignoring it for $MODEL_SIZE."
+    [[ -z "$KV_RESIDENT" ]] || warn "LLM_KV_RESIDENT only applies to Qwen3.8; ignoring it for $MODEL_SIZE."
+    [[ -z "$BATCH_MTP" ]] || warn "LLM_BATCH_MTP only applies to Qwen3.8; ignoring it for $MODEL_SIZE."
+    [[ -z "$PREFILL" ]] || warn "LLM_PREFILL only applies to Qwen3.8; ignoring it for $MODEL_SIZE."
+    [[ "$SPEED" == "auto" ]] || warn "LLM_SPEED only applies to DeepSeek; ignoring it for $MODEL_SIZE."
+    [[ -z "${LLM_RESIDENT_BUDGET_GIB:-}" ]] || warn "LLM_RESIDENT_BUDGET_GIB only applies to Qwen3.8; ignoring it for $MODEL_SIZE."
 else
     # Measured on this profile: 4 workers keeps long-context PP/TG at the
     # default level while using about half the CPU. auto/0 restores the
     # engine's own pool (one worker per logical CPU).
+    case "$KV" in
+        int8|q4_0|k8v4|fp16) ;;
+        *) die "LLM_KV must be int8, q4_0, k8v4 or fp16 for $MODEL_SIZE." ;;
+    esac
     [[ -n "$VISION" ]] || VISION=cpu
     case "$POOL_WORKERS" in
         "") POOL_WORKERS=4 ;;
@@ -371,7 +481,7 @@ esac
 # Two 256K slots do not fit this 16 GB card: the second session costs about
 # 3 GiB of VRAM and shrinks the expert cache from ~3,100 to ~700 slots, which
 # roughly doubles prompt time. The tuned two-request profile is 128K per slot.
-if ((!IS_DEEPSEEK && !IS_QWEN4 && PARALLEL > 1)); then
+if ((!IS_DEEPSEEK && !IS_QWEN4 && !IS_NEMOCHONK && PARALLEL > 1)); then
     if ((!CONTEXT_EXPLICIT)); then
         CONTEXT=128k
         ((SELECT_ONLY)) || log "Qwen parallel $PARALLEL: using 128K per slot (the tuned two-request profile)."
@@ -396,10 +506,10 @@ driver="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/nul
 driver_major="${driver%%.*}"
 [[ "$driver_major" =~ ^[0-9]+$ ]] || die "Unrecognized NVIDIA driver version: $driver"
 if ((driver_major >= 580)); then
-    IMAGE="ghcr.io/niko1221/strata:0.2.27-cuda13"
+    IMAGE="ghcr.io/niko1221/strata:0.2.38-cuda13"
 elif ((driver_major >= 575)); then
-    # 0.2.27 is published for CUDA 12 as well.
-    IMAGE="ghcr.io/niko1221/strata:0.2.27-cuda12"
+    # 0.2.38 is published for CUDA 12 as well.
+    IMAGE="ghcr.io/niko1221/strata:0.2.38-cuda12"
 else
     die "NVIDIA driver $driver is too old for Strata. Driver 575 or newer is required."
 fi
@@ -423,7 +533,13 @@ if ((!IS_QWEN4)); then
                find "$deepseek_dir" -maxdepth 2 -name '*.gguf' -print -quit 2>/dev/null | grep -q .; then
                 MODEL_INSTALLED=1
             fi
-        elif find "$volume_path/Strata-data/models" -maxdepth 4 -name '*.gguf' -print -quit 2>/dev/null | grep -q .; then
+        elif ((IS_NEMOCHONK)); then
+            # Ultra and Compact share one models folder; key the free-space
+            # check on the selected pack, not on any .strata file.
+            if [[ -f "$volume_path/Strata-data/models/nemochonk/NemoChonk-Nano-95B-A7B-$MODEL_SIZE.strata" ]]; then
+                MODEL_INSTALLED=1
+            fi
+        elif find "$volume_path/Strata-data/models" -maxdepth 4 \( -name '*.gguf' -o -name '*.strata' \) -print -quit 2>/dev/null | grep -q .; then
             MODEL_INSTALLED=1
         fi
     fi
@@ -488,7 +604,16 @@ EOF
     fi
     PARALLEL_LINE="Parallel:    $PARALLEL request(s) at a time"$'\n'
     MTP_LINE=""
-    if [[ "$MTP" == "off" ]]; then
+    if ((IS_NEMOCHONK)); then
+        if [[ "$MTP" == "off" ]]; then
+            MTP_LINE="Drafting:    off (DMTP5 shard not loaded)"$'\n'
+        else
+            MTP_LINE="Drafting:    DMTP5 (--mtp on)"$'\n'
+        fi
+        MTP_LINE+="Effort:      $EFFORT"$'\n'
+        [[ -z "$SAMPLING_TEMPERATURE" ]] || MTP_LINE+="Sampling:    temperature=$SAMPLING_TEMPERATURE"$'\n'
+        [[ -z "$STRATA_SET_VALUE" ]] || MTP_LINE+="Extra:       $STRATA_SET_VALUE"$'\n'
+    elif [[ "$MTP" == "off" ]]; then
         MTP_LINE="Drafting:    off"$'\n'
     elif [[ -n "$MTP" ]]; then
         MTP_LINE="Drafting:    auto (DFlash2; MTP for batch slots)"$'\n'
@@ -536,7 +661,7 @@ if ((IS_QWEN4)); then
     SIG_CACHE="$CONVERSATION_CACHE_MIB"
     SIG_DRAFTING="$DRAFTING"
 fi
-TEMPLATE_VERSION=13
+TEMPLATE_VERSION=14
 CONFIG_SIG="$(config_signature "$TEMPLATE_VERSION" "$IMAGE" "$MODEL_FAMILY" "$MODEL_SIZE" \
     "$CONTEXT" "$KV" "$VISION" "$SPEED" "$STRATA_SET_VALUE" "$PARALLEL" "$MTP" "$PRESET" \
     "$BIND_ADDR" "$HOST_PORT" "$GPU_IDS" "$API_KEY" "$EFFORT" \
@@ -571,18 +696,83 @@ PY
 }
 
 qwen4_effort_applied() {
-    local volume_path launch_file
+    local volume_path launch_file expected
     volume_path="$(docker volume inspect -f '{{.Mountpoint}}' "$VOLUME" 2>/dev/null || true)"
     [[ -n "$volume_path" ]] || return 1
     launch_file="$volume_path/state/strata/launch/$PRESET.json"
     [[ -f "$launch_file" ]] || return 1
-    python3 - "$launch_file" "$EFFORT" <<'PY'
+    expected="$EFFORT"
+    if ((IS_NEMOCHONK)); then
+        case "$EFFORT" in
+            off) expected=none ;;
+            xhigh) expected=max ;;
+        esac
+    fi
+    python3 - "$launch_file" "$EFFORT" "$expected" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if config.get("arch") == "nemochonk":
+    raise SystemExit(0 if config.get("reasoning_effort") == sys.argv[3] else 1)
 raise SystemExit(0 if config.get("effort") == sys.argv[2] else 1)
+PY
+}
+
+# NemoChonk sampling temperature lives in the run config's sampling block (the
+# card default is 1.0; greedy 0 is required for DMTP5 speculative decoding).
+# Patch both the installed config (future presets) and this preset's launch
+# config so the value is deterministic on install and restart.
+set_nemochonk_sampling() {
+    [[ -n "$SAMPLING_TEMPERATURE" ]] || return 0
+    local volume_path install_file launch_file
+    volume_path="$(docker volume inspect -f '{{.Mountpoint}}' "$VOLUME" 2>/dev/null || true)"
+    [[ -n "$volume_path" ]] || return 1
+    install_file="$volume_path/install/strata-nemochonk-${MODEL_SIZE,,}.json"
+    launch_file="$volume_path/state/strata/launch/$PRESET.json"
+    python3 - "$install_file" "$launch_file" "$SAMPLING_TEMPERATURE" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+value = float(sys.argv[3])
+patched = False
+for name in sys.argv[1:3]:
+    path = Path(name)
+    if not path.is_file():
+        continue
+    config = json.loads(path.read_text(encoding="utf-8"))
+    sampling = dict(config.get("sampling") or {})
+    sampling["temperature"] = value
+    config["sampling"] = sampling
+    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    patched = True
+raise SystemExit(0 if patched else 1)
+PY
+}
+
+nemochonk_sampling_applied() {
+    [[ -n "$SAMPLING_TEMPERATURE" ]] || return 0
+    local volume_path launch_file
+    volume_path="$(docker volume inspect -f '{{.Mountpoint}}' "$VOLUME" 2>/dev/null || true)"
+    [[ -n "$volume_path" ]] || return 1
+    launch_file="$volume_path/state/strata/launch/$PRESET.json"
+    [[ -f "$launch_file" ]] || return 1
+    python3 - "$launch_file" "$SAMPLING_TEMPERATURE" <<'PY'
+import json
+import math
+import sys
+from pathlib import Path
+
+config = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+value = (config.get("sampling") or {}).get("temperature")
+try:
+    ok = value is not None and math.isclose(float(value), float(sys.argv[2]),
+                                             rel_tol=0.0, abs_tol=1e-6)
+except (TypeError, ValueError):
+    ok = False
+raise SystemExit(0 if ok else 1)
 PY
 }
 
@@ -627,7 +817,16 @@ EOF
         fi
     fi
     MTP_LINE=""
-    if [[ "$MTP" == "off" ]]; then
+    if ((IS_NEMOCHONK)); then
+        if [[ "$MTP" == "off" ]]; then
+            MTP_LINE="Drafting:    off (DMTP5 shard not loaded)"$'\n'
+        else
+            MTP_LINE="Drafting:    DMTP5 (--mtp on)"$'\n'
+        fi
+        MTP_LINE+="Effort:      $EFFORT"$'\n'
+        [[ -z "$SAMPLING_TEMPERATURE" ]] || MTP_LINE+="Sampling:    temperature=$SAMPLING_TEMPERATURE"$'\n'
+        [[ -z "$STRATA_SET_VALUE" ]] || MTP_LINE+="Extra:       $STRATA_SET_VALUE"$'\n'
+    elif [[ "$MTP" == "off" ]]; then
         MTP_LINE="Drafting:    off"$'\n'
     elif [[ -n "$MTP" ]]; then
         MTP_LINE="Drafting:    auto (DFlash2; MTP for batch slots)"$'\n'
@@ -784,6 +983,7 @@ STRATA_SET=$STRATA_SET_VALUE
 PRESET=$PRESET
 PARALLEL=$PARALLEL
 MTP=$MTP
+DRAFTING=$DRAFTING
 POOL_WORKERS=$POOL_WORKERS
 RESIDENT_BUDGET_GIB=$RESIDENT_BUDGET_GIB
 HOST_PORT=$HOST_PORT
@@ -831,6 +1031,12 @@ EOF
       FAMILY: ${MODEL_FAMILY}
       MODEL: ${MODEL_SIZE}
 EOF
+    if ((IS_NEMOCHONK)); then
+        cat <<'EOF'
+      NCX_KV_TYPE: ${KV}
+      DRAFTING: ${DRAFTING}
+EOF
+    fi
     if ((IS_QWEN4)); then
         cat <<'EOF'
       MODEL_PATH: ${MODEL_PATH}
@@ -906,10 +1112,17 @@ install_compose_unit \
 # install the preset is created during setup; that case is handled after the
 # first healthy start below.
 QWEN4_EFFORT_PREAPPLIED=0
-if ((IS_QWEN4)); then
+if ((IS_QWEN4 || IS_NEMOCHONK)); then
     if set_qwen4_preset_effort; then
         QWEN4_EFFORT_PREAPPLIED=1
-        log "Qwen4 preset $PRESET: effort $EFFORT."
+        log "Strata preset $PRESET: effort $EFFORT."
+    fi
+fi
+NEMOCHONK_SAMPLING_PREAPPLIED=0
+if ((IS_NEMOCHONK)) && [[ -n "$SAMPLING_TEMPERATURE" ]]; then
+    if set_nemochonk_sampling; then
+        NEMOCHONK_SAMPLING_PREAPPLIED=1
+        log "Strata preset $PRESET: sampling temperature $SAMPLING_TEMPERATURE."
     fi
 fi
 
@@ -968,7 +1181,7 @@ else
     fi
 fi
 
-if ((IS_QWEN4)); then
+if ((IS_QWEN4 || IS_NEMOCHONK)); then
     if ((QWEN4_EFFORT_PREAPPLIED == 0)); then
         # The entrypoint writes the preset around the first healthy start; give
         # it a few seconds so a first install does not miss the file.
@@ -1001,9 +1214,46 @@ if ((IS_QWEN4)); then
         fi
     fi
     if qwen4_effort_applied; then
-        log "Qwen4 effort is $EFFORT."
+        log "Strata effort is $EFFORT."
     else
-        warn "Qwen4 launch config does not report effort $EFFORT; check the preset and container log."
+        warn "Strata launch config does not report effort $EFFORT; check the preset and container log."
+    fi
+fi
+
+if ((IS_NEMOCHONK)) && [[ -n "$SAMPLING_TEMPERATURE" ]]; then
+    if ((NEMOCHONK_SAMPLING_PREAPPLIED == 0)) || ! nemochonk_sampling_applied; then
+        sampling_ready=0
+        for ((attempt = 0; attempt < 30; attempt++)); do
+            if set_nemochonk_sampling; then
+                sampling_ready=1
+                break
+            fi
+            sleep 1
+        done
+        if ((sampling_ready)); then
+            log "Setting Strata sampling temperature to $SAMPLING_TEMPERATURE and restarting $UNIT."
+            systemctl --user restart "$UNIT"
+            if wait_http_running "$health_url" "${LLM_HEALTH_TIMEOUT:-1800}" "$CONTAINER" "Strata sampling temperature" "$HEALTH_PATTERN"; then
+                :
+            else
+                rc=$?
+                if ((rc == 2 || rc == 3)); then
+                    rollback_compose_service "$UNIT" "$SERVICE_DIR" "$PROJECT" "$CONTAINER"
+                    if ((rc == 2)); then
+                        die "Strata exited after setting sampling temperature $SAMPLING_TEMPERATURE."
+                    fi
+                    die "Strata restarted repeatedly after setting sampling temperature $SAMPLING_TEMPERATURE."
+                fi
+                warn "Strata is still preparing the model after setting sampling temperature $SAMPLING_TEMPERATURE."
+            fi
+        else
+            warn "Strata sampling temperature $SAMPLING_TEMPERATURE was not applied; run config was not found."
+        fi
+    fi
+    if nemochonk_sampling_applied; then
+        log "Strata sampling temperature is $SAMPLING_TEMPERATURE."
+    else
+        warn "Strata launch config does not report sampling temperature $SAMPLING_TEMPERATURE; check the preset and container log."
     fi
 fi
 

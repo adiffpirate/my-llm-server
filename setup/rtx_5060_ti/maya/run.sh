@@ -321,7 +321,7 @@ if ((vram_gb < 24)); then
 fi
 warn "Most experts will be read from RAM or the SSD on this host, so the first load and generation will be slow."
 if systemctl is-active --quiet systemd-oomd 2>/dev/null; then
-    warn "systemd-oomd is active. It can end the model load when memory pressure stays high; see setup/rtx_5060_ti/README.md if the container is killed without an OOM message."
+    warn "systemd-oomd is active. It can end the model load when memory pressure stays high; see setup/rtx_5060_ti/maya/glm-5.3-flash/README.md if the container is killed without an OOM message."
 fi
 
 ensure_core_packages

@@ -1,42 +1,39 @@
 #!/usr/bin/env python3
 """Measure prompt processing (PP) and token generation (TG) on the local server.
 
-The default is an agentic run: several independent agents keep their own chat
-history and advance together through a 1.5x ladder of total prompt sizes
-(10K, 15K, 22.5K, ... up to the served context).  Every round is a real
-incremental chat request, so prompt-cache reuse is visible in `cached_tokens`
-and in PP.
+Fixed protocol: `--concurrency` is required (2, 3 or 5) and every stage uses
+the same protocol.  The script models agentic
+coding sessions: every conversation starts with a shared coding-agent system
+prompt and a fixed tool schema, each agent has its own stable session id /
+session header and chat history, requests use the server's real sampling
+defaults, and the model can call tools (synthetic tool results are fed back
+into the history).  Runs are executed sequentially with 2, then 3, then 5
+independent agents; rounds advance together through a 1.5x ladder of
+total prompt sizes (10K, 15K, 22.5K, ... up to the served context).  Every
+round is a real incremental chat request, so prefix reuse is visible as
+`prefix_reuse_pct` (cached tokens / previous conversation tokens) and TTFT is
+reported as `ttft_s` (queue + prefill, or total_s - tg_s).
 
-  * the served context is read from /v1/models (or --context);
-  * --concurrency agents (default 3) each have distinct prompts and history;
+  * the served context is read from /v1/models;
   * all agents start a round together, finish it, then advance to the next;
+  * each request uses an 8192-token cap (enough for reasoning + a tool
+    call / answer) and stops naturally or at the cap;
   * the final round is clamped to context - generate - safety;
   * each request reports PP/TG/total/queue and cache hit; each round and the
     run as a whole get a summary row and a readable table.
 
-The standard invocation is just:
+The fixed invocation is:
 
-    ./bench.py
+    ./bench.py --concurrency N
 
-The original one-shot ladder is still available:
+`--concurrency` is required and accepts only 2, 3 or 5; each invocation runs
+one stage of the same fixed protocol. Run 2, then 3, then 5 as separate
+invocations when the previous stage passes. No other flags are accepted.
 
-    ./bench.py --one-shot
-    ./bench.py --one-shot --sizes 10000,100000,250000 --concurrency 3
-
-Examples:
-
-    ./bench.py --concurrency 1                  # one agent through the ladder
-    ./bench.py --start 16384 --generate 256     # start at 16K, 256 output
-    ./bench.py --one-shot --stream              # SGLang (no timings block)
-    ./bench.py --one-shot --sizes 1024,8192,32768
-
-The server's own `timings` block is used for PP/TG.  With --one-shot --stream
-(SGLang, llama.cpp without timings) TTFT/decode are derived from the SSE stream.
-Agentic mode is always non-streaming.
+The server's own `timings` block is used for PP/TG.
 """
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import re
@@ -46,26 +43,81 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from types import SimpleNamespace
 from pathlib import Path
 
+BASE = "http://127.0.0.1:8080"
 DEFAULT_KEY = Path.home() / ".config/llm-server/api-key"
-# The one-shot ladder.  A 256K model stops at 200K; larger models also get the
-# 250K step used in the long-context comparison.
-DEFAULT_LADDER = (10_000, 100_000, 200_000, 250_000, 500_000, 1_048_576)
-SMALL_CONTEXT_LADDER = (10_000, 100_000, 200_000, 500_000, 1_048_576)
-SMALL_CONTEXT_LIMIT = 300_000
-DEFAULT_GENERATE = 512
-DEFAULT_CONCURRENCY = "3"
-CONTEXT_SLACK = 512
-LADDER_SAFETY = 16_384
+DEFAULT_GENERATE = 8192
+DEFAULT_TIMEOUT = 7200
+CALIBRATE_CHARS = 16_000
+WARMUP = 1
 
-# Agentic mode: 10K, 15K, 22.5K ... up to context - generate - safety.
+# Fixed agent sequence for every run.
+AGENT_CONCURRENCIES = (2, 3, 5)
+
+# Agentic runs: 10K, 15K, 22.5K ... up to context - generate - safety.
 AGENTIC_START = 10_000
 AGENTIC_GROWTH = 1.5
-AGENTIC_CONCURRENCY = 3
 AGENTIC_SAFETY = 8_192
 AGENTIC_COUNT_LOOPS = 4
 AGENTIC_COUNT_TIMEOUT = 30
+
+# Shared across all agents/sessions (like a real coding harness).
+AGENT_SYSTEM_PROMPT = (
+    "You are a coding agent working in a software repository. Continue the "
+    "task using the context provided. Think briefly, then take the next "
+    "concrete action: call a tool to inspect, test, or change files while work "
+    "remains; only answer in prose when finished. Prefer small, verifiable steps."
+)
+AGENT_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a file or a range of lines from the repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer", "minimum": 1},
+                    "limit": {"type": "integer", "minimum": 1},
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": "Run a shell command in the repository workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "timeout": {"type": "integer", "minimum": 1},
+                },
+                "required": ["command"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "apply_patch",
+            "description": "Apply a unified diff patch to repository files.",
+            "parameters": {
+                "type": "object",
+                "properties": {"patch": {"type": "string"}},
+                "required": ["patch"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
 
 PROSE = (
     "The repository keeps a long migration log. Each entry names the change, "
@@ -164,15 +216,29 @@ def window(samples, start: float, end: float) -> dict:
     }
 
 
-def request(url: str, payload: dict, key: str, timeout: int) -> dict:
+def request(url: str, payload: dict, key: str, timeout: int,
+            extra_headers: dict[str, str] | None = None) -> dict:
     data = json.dumps(payload).encode()
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"},
-    )
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.load(resp)
+
+
+def supports_tools(base: str, key: str) -> bool:
+    """Use tool schemas when the server's chat template advertises tool support."""
+    try:
+        req = urllib.request.Request(base + "/props", headers={"Authorization": "Bearer " + key})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            props = json.load(resp)
+        caps = props.get("chat_template_caps")
+        if isinstance(caps, dict) and "supports_tool_calls" in caps:
+            return bool(caps["supports_tool_calls"])
+    except Exception:  # noqa: BLE001 - missing /props: assume OpenAI-compatible
+        pass
+    return True
 
 
 def stream_request(url: str, payload: dict, key: str, timeout: int) -> dict:
@@ -242,20 +308,27 @@ def model_info(base: str, key: str) -> tuple[str, int]:
         with urllib.request.urlopen(base + "/health", timeout=30) as resp:
             body = json.load(resp)
         return str(body.get("model") or ""), int(body.get("max_context") or 0)
-    except Exception:  # noqa: BLE001 - the caller may pass --context
+    except Exception:  # noqa: BLE001 - caller reports unavailable context
         return "", 0
 
 
 def count_messages(base: str, key: str, model: str, messages: list[dict],
-                   timeout: int) -> int | None:
+                   timeout: int, tools: list[dict] | None = None) -> int | None:
     """Exact prompt count for a message list, when the server exposes it."""
+    payload = {"model": model, "messages": messages}
+    if tools:
+        payload["tools"] = tools
     try:
-        body = request(base + "/v1/messages/count_tokens", {
-            "model": model,
-            "messages": messages,
-        }, key, timeout)
+        body = request(base + "/v1/messages/count_tokens", payload, key, timeout)
     except Exception:  # noqa: BLE001 - SGLang/llama.cpp may not expose it
-        return None
+        if not tools:
+            return None
+        try:
+            body = request(base + "/v1/messages/count_tokens", {
+                "model": model, "messages": messages,
+            }, key, timeout)
+        except Exception:  # noqa: BLE001
+            return None
     for field in ("input_tokens", "prompt_tokens", "tokens"):
         try:
             value = int(body[field])
@@ -285,7 +358,7 @@ def parse_int_list(value) -> list[int]:
             continue
         m = re.fullmatch(r"(\d+)([kKmM]?)", part)
         if not m:
-            raise argparse.ArgumentTypeError(f"not a token count: {part!r}")
+            raise ValueError(f"not a token count: {part!r}")
         number = int(m.group(1))
         unit = m.group(2).lower()
         out.append(number * (1024 if unit == "k" else 1024 * 1024 if unit == "m" else 1))
@@ -313,9 +386,10 @@ def make_agent_text(chars: int, nonce: str, agent: int, round_index: int = -1) -
     """
     tag = f"{nonce}-a{agent + 1}" + (f"-r{round_index + 1}" if round_index >= 0 else "")
     head = (
-        f"Benchmark run {nonce}. You are agent {agent + 1} of this measurement. "
-        "Read the notes and code in your corpus, then summarize the three highest-risk "
-        f"changes and why. Agent tag {tag}.\n\n"
+        f"Continue the repository task for session {tag}. You are agent {agent + 1}. "
+        "Use the available tools to inspect files, run tests, or apply the next change. "
+        "The working context collected so far follows; keep going until the task is "
+        f"complete. Agent tag {tag}.\n\n"
     )
     chars = max(1, int(chars))
     if chars <= len(head):
@@ -338,7 +412,7 @@ def make_agent_text(chars: int, nonce: str, agent: int, round_index: int = -1) -
 
 def agentic_targets(start: int, context: int, generate: int,
                     safety: int = AGENTIC_SAFETY) -> list[int]:
-    """Doubling ladder from `start`, clamped so the final prompt leaves output room."""
+    """1.5x ladder from `start`, clamped so the final prompt leaves output room."""
     if context <= 0 or start <= 0 or generate < 0 or safety < 0:
         return []
     limit = context - generate - safety
@@ -392,12 +466,13 @@ class TokenCounter:
     """Shared, failure-tolerant wrapper around /v1/messages/count_tokens."""
 
     def __init__(self, base: str, key: str, model: str, timeout: int,
-                 max_failures: int = 5):
+                 max_failures: int = 5, tools: list[dict] | None = None):
         self.base = base
         self.key = key
         self.model = model
         self.timeout = timeout
         self.max_failures = max_failures
+        self.tools = tools
         self._lock = threading.Lock()
         self.failures = 0
         self.enabled = True
@@ -409,7 +484,7 @@ class TokenCounter:
             enabled = self.enabled
         if not enabled:
             return None
-        value = count_messages(self.base, self.key, self.model, messages, self.timeout)
+        value = count_messages(self.base, self.key, self.model, messages, self.timeout, self.tools)
         with self._lock:
             if value is None:
                 self.failures += 1
@@ -418,6 +493,191 @@ class TokenCounter:
             else:
                 self.failures = 0
         return value
+
+
+def _fill_block(head: str, block: str, chars: int, tag: str) -> str:
+    chars = max(1, int(chars))
+    if chars <= len(head):
+        return (head[:chars] or "ok")
+    parts = [head]
+    length = len(head)
+    index = 0
+    while length < chars:
+        marker = f"\n[{tag} #{index}]\n"
+        addition = marker + block
+        room = chars - length
+        if len(addition) > room:
+            addition = addition[:room]
+        parts.append(addition)
+        length += len(addition)
+        index += 1
+    return "".join(parts)
+
+
+def make_tool_content(tool_name: str, arguments, chars: int, nonce: str,
+                      agent: int, round_index: int) -> str:
+    """Deterministic realistic file/log/patch output for a simulated tool call."""
+    args: dict = {}
+    if isinstance(arguments, dict):
+        args = arguments
+    elif isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+            if isinstance(parsed, dict):
+                args = parsed
+        except Exception:  # noqa: BLE001 - model arguments may be partial JSON
+            args = {}
+    tag = f"{nonce}-a{agent + 1}-r{round_index + 1}-{tool_name}"
+    chars = max(1, int(chars))
+    if tool_name == "read_file":
+        path = str(args.get("path") or "src/agent/session.py")
+        start = int(args.get("offset") or 1)
+        head = f"--- {path} (from line {start}) [{tag}] ---\n"
+        block = "\n".join(
+            f"{i:05d}  {line}" for i, line in enumerate(CODE.splitlines(), start=start)
+        ) + "\n"
+        return _fill_block(head, block, chars, tag)
+    if tool_name == "run_command":
+        command = str(args.get("command") or "pytest -q")
+        head = f"$ {command}\n[{tag}]\n"
+        block = (
+            "tests/test_agent.py::test_session_resume PASSED\n"
+            "tests/test_agent.py::test_tool_result_merge PASSED\n"
+            "tests/test_agent.py::test_cache_prefix_reuse PASSED\n"
+            "tests/test_agent.py::test_incremental_context FAILED\n"
+            "1 failed, 3 passed in 4.21s\n"
+            "AssertionError: expected cached prefix to be preserved\n"
+        )
+        return _fill_block(head, block, chars, tag)
+    if tool_name == "apply_patch":
+        head = f"--- a/src/agent/session.py\n+++ b/src/agent/session.py\n[{tag}]\n"
+        lines = CODE.splitlines()
+        block = "".join(
+            ("-" if i % 3 == 1 else "+" if i % 3 == 2 else " ") + line + "\n"
+            for i, line in enumerate(lines)
+        )
+        return _fill_block(head, block, chars, tag)
+    return _fill_block(f"[{tool_name} result: {tag}]\n",
+                       (PROSE + "\n" + CODE + "\n"), chars, tag)
+
+
+def normalize_tool_calls(tool_calls, nonce: str, agent: int,
+                         round_index: int) -> list[dict]:
+    out: list[dict] = []
+    for call_index, call in enumerate(tool_calls or []):
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+        name = str(fn.get("name") or "tool")
+        arguments = fn.get("arguments")
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments or {})
+        out.append({
+            "id": str(call.get("id") or f"call_{nonce}_{agent}_{round_index}_{call_index}"),
+            "type": str(call.get("type") or "function"),
+            "function": {"name": name, "arguments": arguments},
+        })
+    return out
+
+
+def build_tool_messages(tool_calls: list[dict], total_chars: int, nonce: str,
+                        agent: int, round_index: int) -> list[dict]:
+    calls = tool_calls or []
+    if not calls:
+        return []
+    per = max(64, int(total_chars) // max(1, len(calls)))
+    messages: list[dict] = []
+    remaining = max(1, int(total_chars))
+    for index, call in enumerate(calls):
+        fn = call.get("function") or {}
+        name = str(fn.get("name") or "tool")
+        chars = remaining if index == len(calls) - 1 else min(per, remaining)
+        remaining = max(0, remaining - chars)
+        content = make_tool_content(name, fn.get("arguments"), chars, nonce, agent,
+                                    round_index)
+        messages.append({
+            "role": "tool",
+            "tool_call_id": str(call.get("id") or f"call_{nonce}_{agent}_{round_index}_{index}"),
+            "name": name,
+            "content": content,
+        })
+    return messages
+
+
+def _token_tolerance(target: int) -> int:
+    return max(64, min(4_096, int(target * 0.01)))
+
+
+def build_step_messages(*, history: list[dict], target: int, ratio: float,
+                        counter: TokenCounter | None, nonce: str, agent: int,
+                        round_index: int, tool_calls: list[dict] | None = None,
+                        initial: bool = False) -> tuple[list[dict], int | None]:
+    """Build the next request from a realistic agent step.
+
+    * initial: system history + first user task/context sized near `target`;
+    * tool_calls: assistant called tools -> append tool result messages sized to
+      reach `target` (the agent continues from the tool results);
+    * otherwise: assistant answered -> append the next user follow-up turn sized
+      to reach `target`.
+    """
+    base_tokens = counter.count(history) if counter is not None else None
+    if base_tokens is None:
+        base_tokens = estimate_tokens(history, ratio)
+    need = target - base_tokens
+    tolerance = _token_tolerance(target)
+
+    if initial:
+        new_chars = max(1, int(max(1, need) * ratio))
+        text = make_agent_text(new_chars, nonce, agent, 0)
+        messages = list(history) + [{"role": "user", "content": text}]
+        if counter is None:
+            return messages, None
+        for _ in range(AGENTIC_COUNT_LOOPS):
+            exact = counter.count(messages)
+            if exact is None:
+                return messages, None
+            if abs(exact - target) <= tolerance:
+                return messages, exact
+            new_chars = max(1, int(new_chars + (target - exact) * ratio))
+            text = make_agent_text(new_chars, nonce, agent, 0)
+            messages = list(history) + [{"role": "user", "content": text}]
+        return messages, counter.count(messages)
+
+    if tool_calls:
+        total_chars = max(64, int(max(1, need) * ratio))
+        messages = list(history) + build_tool_messages(
+            tool_calls, total_chars, nonce, agent, round_index)
+        if counter is None:
+            return messages, None
+        for _ in range(AGENTIC_COUNT_LOOPS):
+            exact = counter.count(messages)
+            if exact is None:
+                return messages, None
+            if abs(exact - target) <= tolerance:
+                return messages, exact
+            total_chars = max(64, int(total_chars + (target - exact) * ratio))
+            messages = list(history) + build_tool_messages(
+                tool_calls, total_chars, nonce, agent, round_index)
+        return messages, counter.count(messages)
+
+    new_chars = max(1, int(max(1, need) * ratio)) if need > 0 else 16
+    if need <= 0:
+        messages = list(history) + [{"role": "user", "content": "Continue."}]
+        return messages, base_tokens
+    text = make_agent_text(new_chars, nonce, agent, round_index)
+    messages = list(history) + [{"role": "user", "content": text}]
+    if counter is None:
+        return messages, None
+    for _ in range(AGENTIC_COUNT_LOOPS):
+        exact = counter.count(messages)
+        if exact is None:
+            return messages, None
+        if abs(exact - target) <= tolerance:
+            return messages, exact
+        new_chars = max(1, int(new_chars + (target - exact) * ratio))
+        text = make_agent_text(new_chars, nonce, agent, round_index)
+        messages = list(history) + [{"role": "user", "content": text}]
+    return messages, counter.count(messages)
 
 
 def build_round_messages(*, history: list[dict], target: int, ratio: float,
@@ -492,23 +752,32 @@ def _http_error_body(exc: urllib.error.HTTPError) -> str:
 
 
 def run_chat(base: str, key: str, model: str, messages: list[dict], generate: int,
-             timeout: int, stream: bool = False) -> dict:
-    """Send one chat completion and return a uniform result shape."""
+             timeout: int, stream: bool = False, tools: list[dict] | None = None,
+             session_id: str | None = None) -> dict:
+    """Send one chat completion with the server's default sampling."""
     payload = {
         "model": model,
         "messages": messages,
         "max_tokens": generate,
-        "temperature": 0,
     }
+    if tools:
+        payload["tools"] = tools
     if stream:
         payload["stream"] = True
         payload["stream_options"] = {"include_usage": True}
+    extra_headers = None
+    if session_id:
+        extra_headers = {
+            "x-session-id": session_id,
+            "x-opencode-session-id": session_id,
+        }
     started = time.monotonic()
     try:
         if stream:
             body = stream_request(base + "/v1/chat/completions", payload, key, timeout)
         else:
-            body = request(base + "/v1/chat/completions", payload, key, timeout)
+            body = request(base + "/v1/chat/completions", payload, key, timeout,
+                           extra_headers=extra_headers)
         return {"start": started, "end": time.monotonic(), "status": 200, "body": body}
     except urllib.error.HTTPError as exc:
         return {"start": started, "end": time.monotonic(), "status": exc.code,
@@ -675,29 +944,31 @@ def token_totals(rows: list[dict]) -> dict:
     ok = [row for row in rows if row.get("status") == 200]
     prompt_tokens = sum(int_or_none(row.get("prompt_tokens")) or 0 for row in ok)
     completion_tokens = sum(int_or_none(row.get("completion_tokens")) or 0 for row in ok)
-    cache_prompt = 0
     cached_sum = 0
     cache_reported = 0
+    prev_sum = 0
+    reused_sum = 0
+    reuse_reported = 0
     for row in ok:
-        prompt = int_or_none(row.get("prompt_tokens"))
-        if not prompt:
-            continue
-        cache_prompt += prompt
         cached = int_or_none(row.get("cached_tokens"))
         if cached is not None:
             cache_reported += 1
             cached_sum += cached
-    # If the server never reports cached tokens, the cache hit is unknown rather
-    # than zero.  If it reports on some rows, a missing value counts as a miss so
-    # a cache-disabled run cannot inflate the percentage.
+        previous = int_or_none(row.get("previous_context_tokens"))
+        if cached is not None and previous and previous > 0:
+            prev_sum += previous
+            reused_sum += cached
+            reuse_reported += 1
+    prefix_reuse = None
+    if prev_sum > 0:
+        prefix_reuse = round(min(100.0, 100.0 * reused_sum / prev_sum), 2)
     return {
         "ok": ok,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "cached_tokens": cached_sum if cache_reported else None,
-        "cache_hit_pct": (round(100.0 * cached_sum / cache_prompt, 2)
-                          if cache_reported and cache_prompt else None),
-        "cache_reported": cache_reported,
+        "prefix_reuse_pct": prefix_reuse,
+        "prefix_reuse_reported": reuse_reported,
     }
 
 
@@ -724,7 +995,8 @@ def agent_resource_fields(stats: dict, pp_rate, tg_rate) -> dict:
 
 def agent_request_row(result: dict, *, label: str, model: str, context: int,
                       concurrency: int, generate: int, agent: int,
-                      round_index: int, target: int) -> dict:
+                      round_index: int, target: int,
+                      previous_context_tokens: int | None = None) -> dict:
     body = result.get("body") or {}
     timings = body.get("timings") or {}
     usage = body.get("usage") or {}
@@ -745,8 +1017,12 @@ def agent_request_row(result: dict, *, label: str, model: str, context: int,
                if pp_s is not None and tg_s is not None and result.get("status") == 200
                else None)
     cached = cached_tokens_from_usage(usage)
-    cache_hit_pct = (round(100.0 * cached / prompt_tokens, 2)
-                     if cached is not None and prompt_tokens else None)
+    previous_context = int_or_none(previous_context_tokens)
+    prefix_reuse_pct = None
+    if cached is not None and previous_context and previous_context > 0:
+        prefix_reuse_pct = round(min(100.0, 100.0 * cached / previous_context), 2)
+    ttft_s = (round(pp_s + queue_s, 3)
+              if pp_s is not None and queue_s is not None else None)
     choices = body.get("choices") or []
     finish = choices[0].get("finish_reason") if choices else None
     return {
@@ -765,11 +1041,13 @@ def agent_request_row(result: dict, *, label: str, model: str, context: int,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "cached_tokens": cached,
-        "cache_hit_pct": cache_hit_pct,
+        "previous_context_tokens": previous_context,
+        "prefix_reuse_pct": prefix_reuse_pct,
         "pp_tok_s": pp_rate,
         "pp_s": round(pp_s, 3) if pp_s is not None else None,
         "tg_tok_s": tg_rate,
         "tg_s": round(tg_s, 3) if tg_s is not None else None,
+        "ttft_s": ttft_s,
         "total_s": round(total_s, 3),
         "queue_s": round(queue_s, 3) if queue_s is not None else None,
         "finish_reason": finish,
@@ -797,11 +1075,13 @@ def agent_skipped_row(*, label: str, model: str, context: int, concurrency: int,
         "prompt_tokens": None,
         "completion_tokens": None,
         "cached_tokens": None,
-        "cache_hit_pct": None,
+        "previous_context_tokens": None,
+        "prefix_reuse_pct": None,
         "pp_tok_s": None,
         "pp_s": None,
         "tg_tok_s": None,
         "tg_s": None,
+        "ttft_s": None,
         "total_s": None,
         "queue_s": None,
         "finish_reason": None,
@@ -840,10 +1120,12 @@ def agent_round_summary(rows: list[dict], *, label: str, model: str, context: in
         "prompt_tokens": totals["prompt_tokens"],
         "completion_tokens": totals["completion_tokens"],
         "cached_tokens": totals["cached_tokens"],
-        "cache_hit_pct": totals["cache_hit_pct"],
-        "cache_reported": totals["cache_reported"],
+        "prefix_reuse_pct": totals["prefix_reuse_pct"],
+        "prefix_reuse_reported": totals["prefix_reuse_reported"],
         "pp_tok_s_mean": mean_or_none(row.get("pp_tok_s") for row in ok),
         "tg_tok_s_mean": mean_or_none(row.get("tg_tok_s") for row in ok),
+        "ttft_s_mean": mean_or_none(row.get("ttft_s") for row in ok),
+        "ttft_s_max": max((val for val in (float_or_none(row.get("ttft_s")) for row in ok) if val is not None), default=None),
         "agg_tg_tok_s": round(totals["completion_tokens"] / wall_s, 2) if wall_s > 0 else None,
         "agg_total_tok_s": (round((totals["prompt_tokens"] + totals["completion_tokens"]) / wall_s, 2)
                             if wall_s > 0 else None),
@@ -871,10 +1153,12 @@ def agent_rollup(rows: list[dict], *, agent: int) -> dict:
         "prompt_tokens": totals["prompt_tokens"],
         "completion_tokens": totals["completion_tokens"],
         "cached_tokens": totals["cached_tokens"],
-        "cache_hit_pct": totals["cache_hit_pct"],
-        "cache_reported": totals["cache_reported"],
+        "prefix_reuse_pct": totals["prefix_reuse_pct"],
+        "prefix_reuse_reported": totals["prefix_reuse_reported"],
         "pp_tok_s_mean": mean_or_none(row.get("pp_tok_s") for row in ok),
         "tg_tok_s_mean": mean_or_none(row.get("tg_tok_s") for row in ok),
+        "ttft_s_mean": mean_or_none(row.get("ttft_s") for row in ok),
+        "ttft_s_max": max((val for val in (float_or_none(row.get("ttft_s")) for row in ok) if val is not None), default=None),
         "queue_max_s": round(max(queues), 3) if queues else None,
         "wall_s": round(wall_span(rows), 3),
         "errors": [row.get("error") for row in rows if row.get("error")],
@@ -907,12 +1191,14 @@ def agent_final_summary(rows: list[dict], round_summaries: list[dict],
         "prompt_tokens": totals["prompt_tokens"],
         "completion_tokens": totals["completion_tokens"],
         "cached_tokens": totals["cached_tokens"],
-        "cache_hit_pct": totals["cache_hit_pct"],
-        "cache_reported": totals["cache_reported"],
+        "prefix_reuse_pct": totals["prefix_reuse_pct"],
+        "prefix_reuse_reported": totals["prefix_reuse_reported"],
         "requests_ok": len(ok),
         "requests_total": len(rows),
         "pp_tok_s_mean": mean_or_none(row.get("pp_tok_s") for row in ok),
         "tg_tok_s_mean": mean_or_none(row.get("tg_tok_s") for row in ok),
+        "ttft_s_mean": mean_or_none(row.get("ttft_s") for row in ok),
+        "ttft_s_max": max((val for val in (float_or_none(row.get("ttft_s")) for row in ok) if val is not None), default=None),
         "agg_tg_tok_s": round(totals["completion_tokens"] / wall_s, 2) if wall_s > 0 else None,
         "agg_total_tok_s": (round((totals["prompt_tokens"] + totals["completion_tokens"]) / wall_s, 2)
                             if wall_s > 0 else None),
@@ -956,7 +1242,7 @@ def fmt_pct(value, digits: int = 1) -> str:
 
 AGENT_REQUEST_HEADER = (
     f"{'agent':>5} {'round':>5} {'target':>8} {'prompt':>8} {'comp':>5} {'cached':>8} "
-    f"{'cache%':>7} {'pp_s':>7} {'PP tok/s':>9} {'tg_s':>7} {'TG tok/s':>9} "
+    f"{'reuse%':>7} {'ttft_s':>7} {'pp_s':>7} {'PP tok/s':>9} {'tg_s':>7} {'TG tok/s':>9} "
     f"{'total_s':>8} {'queue_s':>8} {'finish':>12}"
 )
 
@@ -967,7 +1253,8 @@ def print_agent_request(row: dict) -> None:
     finish = str(finish)
     print(f"{row['agent']:>5} {row['round']:>5} {row['target_tokens']:>8} "
           f"{fmt_num(row.get('prompt_tokens'), 0):>8} {fmt_num(row.get('completion_tokens'), 0):>5} "
-          f"{fmt_num(row.get('cached_tokens'), 0):>8} {fmt_num(row.get('cache_hit_pct'), 1):>7} "
+          f"{fmt_num(row.get('cached_tokens'), 0):>8} {fmt_num(row.get('prefix_reuse_pct'), 1):>7} "
+          f"{fmt_num(row.get('ttft_s'), 2):>7} "
           f"{fmt_num(row.get('pp_s'), 2):>7} {fmt_num(row.get('pp_tok_s'), 1):>9} "
           f"{fmt_num(row.get('tg_s'), 2):>7} {fmt_num(row.get('tg_tok_s'), 1):>9} "
           f"{fmt_num(row.get('total_s'), 2):>8} {fmt_num(row.get('queue_s'), 2):>8} "
@@ -980,7 +1267,8 @@ def print_agent_request(row: dict) -> None:
 def print_round_summary(summary: dict) -> None:
     print(f"round {summary['round']} target={summary['target_tokens']} "
           f"wall={fmt_num(summary['wall_s'], 2)}s "
-          f"cache={fmt_pct(summary['cache_hit_pct'])} "
+          f"reuse={fmt_pct(summary['prefix_reuse_pct'])} "
+          f"ttft={fmt_num(summary['ttft_s_max'], 2)}s "
           f"PP={fmt_num(summary['pp_tok_s_mean'], 1)} "
           f"TG={fmt_num(summary['tg_tok_s_mean'], 1)} "
           f"aggTG={fmt_num(summary['agg_tg_tok_s'], 2)} "
@@ -996,27 +1284,30 @@ def print_final_summary(final: dict) -> None:
           f"rounds={final['rounds_completed']}/{final['rounds_planned']} "
           f"prompt={final['prompt_tokens']} completion={final['completion_tokens']} "
           f"cached={fmt_num(final['cached_tokens'], 0)} "
-          f"cache={fmt_pct(final['cache_hit_pct'])} "
+          f"reuse={fmt_pct(final['prefix_reuse_pct'])} "
+          f"ttft_mean={fmt_num(final['ttft_s_mean'], 2)}s ttft_max={fmt_num(final['ttft_s_max'], 2)}s "
           f"ok={final['requests_ok']}/{final['requests_total']}{aborted}", flush=True)
-    header = (f"{'round':>5} {'target':>8} {'wall_s':>8} {'cache%':>7} {'PP mean':>9} "
+    header = (f"{'round':>5} {'target':>8} {'wall_s':>8} {'reuse%':>7} {'ttft_max':>8} {'PP mean':>9} "
               f"{'TG mean':>9} {'aggTG':>9} {'aggTotal':>9} {'ok':>7} {'queue_max':>9}")
     print("\n" + header, flush=True)
     print("-" * len(header), flush=True)
     for summary in final.get("per_round") or []:
         print(f"{summary['round']:>5} {summary['target_tokens']:>8} "
-              f"{fmt_num(summary['wall_s'], 2):>8} {fmt_num(summary['cache_hit_pct'], 1):>7} "
+              f"{fmt_num(summary['wall_s'], 2):>8} {fmt_num(summary['prefix_reuse_pct'], 1):>7} "
+              f"{fmt_num(summary['ttft_s_max'], 2):>8} "
               f"{fmt_num(summary['pp_tok_s_mean'], 1):>9} {fmt_num(summary['tg_tok_s_mean'], 1):>9} "
               f"{fmt_num(summary['agg_tg_tok_s'], 2):>9} {fmt_num(summary['agg_total_tok_s'], 2):>9} "
               f"{summary['requests_ok']:>3}/{summary['requests_total']:<3} "
               f"{fmt_num(summary['queue_max_s'], 2):>9}", flush=True)
-    agent_header = (f"{'agent':>5} {'rounds':>7} {'prompt':>10} {'comp':>8} {'cache%':>7} "
-                    f"{'PP mean':>9} {'TG mean':>9} {'wall_s':>8}")
+    agent_header = (f"{'agent':>5} {'rounds':>7} {'prompt':>10} {'comp':>8} {'reuse%':>7} "
+                    f"{'ttft_max':>8} {'PP mean':>9} {'TG mean':>9} {'wall_s':>8}")
     print("\n" + agent_header, flush=True)
     print("-" * len(agent_header), flush=True)
     for agent in final.get("agents") or []:
         print(f"{agent['agent']:>5} {agent['rounds_ok']:>3}/{agent['rounds']:<3} "
               f"{agent['prompt_tokens']:>10} {agent['completion_tokens']:>8} "
-              f"{fmt_num(agent['cache_hit_pct'], 1):>7} {fmt_num(agent['pp_tok_s_mean'], 1):>9} "
+              f"{fmt_num(agent['prefix_reuse_pct'], 1):>7} {fmt_num(agent['ttft_s_max'], 2):>8} "
+              f"{fmt_num(agent['pp_tok_s_mean'], 1):>9} "
               f"{fmt_num(agent['tg_tok_s_mean'], 1):>9} {fmt_num(agent['wall_s'], 2):>8}", flush=True)
     if final.get("errors"):
         print("\nerrors:", flush=True)
@@ -1032,7 +1323,8 @@ def run_agentic(args, key: str, model: str, context: int,
         return 2
     nonce = f"{int(time.time())}-{os.getpid()}"
     print(f"model={model} context={context} agents={concurrency} start={targets[0]} "
-          f"generate={args.generate} rounds={len(targets)} label={args.label or '-'}", flush=True)
+          f"generate={args.generate} rounds={len(targets)} label={args.label or '-'} "
+          f"tools={'on' if args.tools else 'off'} system=on sampling=server-default", flush=True)
     print("ladder=" + ",".join(str(target) for target in targets), flush=True)
 
     cal_text = make_text(args.calibrate_chars, nonce + "-cal")
@@ -1066,15 +1358,16 @@ def run_agentic(args, key: str, model: str, context: int,
         try:
             request(args.base + "/v1/chat/completions", {
                 "model": model,
-                "messages": [{"role": "user", "content": warm_text}],
+                "messages": [{"role": "system", "content": AGENT_SYSTEM_PROMPT},
+                             {"role": "user", "content": warm_text}],
                 "max_tokens": 64,
-                "temperature": 0,
             }, key, args.timeout)
             print("warmup=ok", flush=True)
         except Exception as exc:  # noqa: BLE001 - a warmup failure is not the measurement
             print(f"warmup failed: {type(exc).__name__}: {exc}", flush=True)
 
-    counter = TokenCounter(args.base, key, model, count_timeout, max_failures=2)
+    counter = TokenCounter(args.base, key, model, count_timeout, max_failures=2,
+                            tools=args.tools)
     round_results: list[list[dict | None]] = [[None for _ in range(concurrency)]
                                               for _ in targets]
     agent_rows: list[list[dict]] = [[] for _ in range(concurrency)]
@@ -1085,7 +1378,12 @@ def run_agentic(args, key: str, model: str, context: int,
     barrier_timeout = max(600, args.timeout + 300)
 
     def worker(index: int) -> None:
-        history: list[dict] = []
+        session_id = f"bench-{nonce}-a{index + 1}"
+        system_history = [{"role": "system", "content": AGENT_SYSTEM_PROMPT}]
+        last_messages: list[dict] | None = None
+        last_status: int | None = None
+        last_message: dict = {}
+        previous_context_tokens: int | None = None
         stopped = False
         try:
             for round_index, target in enumerate(targets):
@@ -1095,9 +1393,38 @@ def run_agentic(args, key: str, model: str, context: int,
                     prep_error = "agent stopped after an earlier error"
                 else:
                     try:
-                        messages, _ = build_round_messages(
-                            history=history, target=target, ratio=ratio, counter=counter,
-                            nonce=nonce, agent=index, round_index=round_index)
+                        if round_index == 0:
+                            messages, _ = build_step_messages(
+                                history=system_history, target=target, ratio=ratio,
+                                counter=counter, nonce=nonce, agent=index,
+                                round_index=0, initial=True)
+                        elif last_messages is None:
+                            prep_error = "agent has no prior conversation"
+                            stopped = True
+                        elif last_status == 200:
+                            content = last_message.get("content")
+                            tool_calls = normalize_tool_calls(
+                                last_message.get("tool_calls"), nonce, index,
+                                round_index - 1)
+                            assistant_msg: dict = {
+                                "role": "assistant",
+                                "content": content if isinstance(content, str) else "",
+                            }
+                            if tool_calls:
+                                assistant_msg["tool_calls"] = tool_calls
+                            history = list(last_messages) + [assistant_msg]
+                            messages, _ = build_step_messages(
+                                history=history, target=target, ratio=ratio,
+                                counter=counter, nonce=nonce, agent=index,
+                                round_index=round_index,
+                                tool_calls=tool_calls or None)
+                        else:
+                            # Non-fatal HTTP error: keep the conversation growing
+                            # with a fresh user follow-up.
+                            messages, _ = build_step_messages(
+                                history=list(last_messages), target=target, ratio=ratio,
+                                counter=counter, nonce=nonce, agent=index,
+                                round_index=round_index)
                     except Exception as exc:  # noqa: BLE001 - record and keep the barrier
                         prep_error = f"prompt build failed: {type(exc).__name__}: {exc}"
                         stopped = True
@@ -1112,26 +1439,34 @@ def run_agentic(args, key: str, model: str, context: int,
                         concurrency=concurrency, generate=args.generate, agent=index,
                         round_index=round_index, target=target,
                         reason=prep_error or "agent stopped")
+                    last_status = None
                 else:
                     result = run_chat(args.base, key, model, messages, args.generate,
-                                      args.timeout, False)
+                                      args.timeout, False, tools=args.tools,
+                                      session_id=session_id)
                     row = agent_request_row(
                         result, label=args.label, model=model, context=context,
                         concurrency=concurrency, generate=args.generate, agent=index,
-                        round_index=round_index, target=target)
+                        round_index=round_index, target=target,
+                        previous_context_tokens=previous_context_tokens)
+                    last_messages = messages
+                    last_status = result.get("status")
                     if result.get("status") == 200:
                         body = result.get("body") or {}
                         choices = body.get("choices") or []
-                        message = (choices[0].get("message") or {}) if choices else {}
-                        content = message.get("content")
-                        if content is None:
-                            content = message.get("reasoning_content")
-                        history = list(messages) + [{
-                            "role": "assistant",
-                            "content": content if isinstance(content, str) else "",
-                        }]
-                    elif agent_error_is_fatal(result.get("status"), result.get("error")):
-                        stopped = True
+                        last_message = (choices[0].get("message") or {}) if choices else {}
+                        tool_calls = normalize_tool_calls(
+                            last_message.get("tool_calls"), nonce, index, round_index)
+                        row["tool_calls"] = len(tool_calls)
+                        prompt_tokens = int_or_none(row.get("prompt_tokens"))
+                        completion_tokens = int_or_none(row.get("completion_tokens"))
+                        previous_context_tokens = ((prompt_tokens or 0) + (completion_tokens or 0)
+                                                   if prompt_tokens is not None else None)
+                    else:
+                        last_message = {}
+                        previous_context_tokens = None
+                        if agent_error_is_fatal(result.get("status"), result.get("error")):
+                            stopped = True
 
                 with results_lock:
                     round_results[round_index][index] = row
@@ -1236,224 +1571,59 @@ def run_agentic(args, key: str, model: str, context: int,
     return 1 if aborted or not final["requests_ok"] else 0
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base", default=os.environ.get("LLM_BASE", "http://127.0.0.1:8080"))
-    parser.add_argument("--key-file", default=str(DEFAULT_KEY))
-    parser.add_argument("--model")
-    parser.add_argument("--context", type=int, default=0,
-                        help="override the context read from /v1/models")
-    parser.add_argument("--generate", type=int, default=DEFAULT_GENERATE,
-                        help=f"output tokens per request (default {DEFAULT_GENERATE})")
-    parser.add_argument("--concurrency", default=None,
-                        help=(f"agentic: number of independent agents "
-                              f"(default {AGENTIC_CONCURRENCY}); one-shot: N or comma list, "
-                              f"e.g. 3 or 1,3 (default {DEFAULT_CONCURRENCY})"))
-    parser.add_argument("--warmup", type=int, default=1,
-                        help="one short warm-up request before measuring (default 1)")
-    parser.add_argument("--label", default="")
-    parser.add_argument("--out", help="append JSON lines here")
-    parser.add_argument("--timeout", type=int, default=7200)
-    parser.add_argument("--calibrate-chars", type=int, default=16000)
-    parser.add_argument("--one-shot", action="store_true",
-                        help="run the original one-shot size ladder instead of the agentic run")
-    parser.add_argument("--start", type=int, default=None,
-                        help=(f"agentic first prompt size, x{AGENTIC_GROWTH:g} each round "
-                              f"(default {AGENTIC_START})"))
-    parser.add_argument("--sizes", "--tokens", dest="sizes", default=None,
-                        help="one-shot only: comma/space list, e.g. 10000,100000,250000,500000")
-    parser.add_argument("--ladder", default=None,
-                        help="one-shot only: override the default 10k,100k,200k,500k,1M ladder")
-    parser.add_argument("--repeat", type=int, default=1,
-                        help="one-shot only: repeat each size (default 1)")
-    parser.add_argument("--stream", action="store_true",
-                        help=("one-shot only: use streaming TTFT for servers without a "
-                              "timings block (SGLang)"))
-    return parser
-
-
-def run_one_shot(args, key: str, model: str, context: int) -> int:
-    from_default_ladder = not args.sizes and not args.ladder
-    if args.sizes:
-        requested = parse_int_list(args.sizes)
-    elif args.ladder:
-        requested = parse_int_list(args.ladder)
-    elif context and context < SMALL_CONTEXT_LIMIT:
-        requested = list(SMALL_CONTEXT_LADDER)
-    else:
-        requested = list(DEFAULT_LADDER)
-    if not requested:
-        print("no prompt sizes", file=sys.stderr)
-        return 2
-    concurrency = parse_int_list(
-        args.concurrency if args.concurrency is not None else DEFAULT_CONCURRENCY) or [1]
-    if any(c < 1 for c in concurrency):
-        print("--concurrency must be positive", file=sys.stderr)
-        return 2
-    nonce = str(int(time.time()))
-    print(f"model={model} context={context or 'unknown'} generate={args.generate} "
-          f"concurrency={concurrency} label={args.label or '-'}", flush=True)
-
-    cal_text = make_text(args.calibrate_chars, nonce + "-cal")
-    cal = request(args.base + "/v1/chat/completions", {
-        "model": model,
-        "messages": [{"role": "user", "content": cal_text}],
-        "max_tokens": 4,
-        "temperature": 0,
-    }, key, args.timeout)
-    cal_tokens = cal["usage"]["prompt_tokens"]
-    ratio = len(cal_text) / cal_tokens
-    count_note = "server tokenizer" if count_tokens(args.base, key, model, cal_text, 60) else "calibrated"
-    print(f"calibration={cal_tokens} tokens ratio={ratio:.3f} chars/token count={count_note}", flush=True)
-
-    if args.warmup:
-        warm_text, _ = prompt_for_target(args.base, key, model, 1024, ratio,
-                                         nonce + "-warm", args.timeout)
-        try:
-            request(args.base + "/v1/chat/completions", {
-                "model": model,
-                "messages": [{"role": "user", "content": warm_text}],
-                "max_tokens": 64,
-                "temperature": 0,
-            }, key, args.timeout)
-            print("warmup=ok", flush=True)
-        except Exception as exc:  # noqa: BLE001 - a warmup failure is not the measurement
-            print(f"warmup failed: {type(exc).__name__}: {exc}", flush=True)
-
-    headers = f"{'conc':>4} {'size':>9} {'prompt':>9} {'gen':>5} {'PP mean':>9} {'TG mean':>9} {'wall s':>9} {'agg TG':>9} {'ok':>4} {'queue max':>9}"
-    print("\n" + headers, flush=True)
-    print("-" * len(headers), flush=True)
-
-    safety = LADDER_SAFETY if from_default_ladder else CONTEXT_SLACK
-    for target in requested:
-        if context and target + args.generate + safety > context:
-            reason = f"target {target}+{args.generate}+{CONTEXT_SLACK} > context {context}"
-            for conc in concurrency:
-                for rep in range(args.repeat):
-                    row = skipped_row(label=args.label, model=model, context=context,
-                                      target=target, generate=args.generate, concurrency=conc,
-                                      repeat=rep, reason=reason)
-                    print(f"SKIP size={target} conc={conc}: {reason}", flush=True)
-                    if args.out:
-                        with open(args.out, "a", encoding="utf-8") as fh:
-                            fh.write(json.dumps(row) + "\n")
-            continue
-        # Distinct prompts for the concurrent requests: an identical prompt would let
-        # a stock server's prompt cache reuse the first read and make the comparison
-        # meaningless.  The pool profile we measure has --prompt-cache 0, but the
-        # benchmark must not depend on that.
-        texts: list[str] = []
-        actuals: list[int] = []
-        for index in range(max(concurrency)):
-            text, exact = prompt_for_target(args.base, key, model, target, ratio,
-                                            f"{nonce}-{target}-{index}", args.timeout)
-            texts.append(text)
-            actuals.append(exact if exact is not None else int(target))
-        actual = max(actuals)
-        if context and actual + args.generate + safety > context:
-            reason = f"actual prompt {actual}+{args.generate}+{safety} > context {context}"
-            for conc in concurrency:
-                for rep in range(args.repeat):
-                    row = skipped_row(label=args.label, model=model, context=context,
-                                      target=target, generate=args.generate, concurrency=conc,
-                                      repeat=rep, reason=reason)
-                    print(f"SKIP size={target} conc={conc}: {reason}", flush=True)
-                    if args.out:
-                        with open(args.out, "a", encoding="utf-8") as fh:
-                            fh.write(json.dumps(row) + "\n")
-            continue
-        for conc in concurrency:
-            for rep in range(args.repeat):
-                sampler = Sampler()
-                sampler.start()
-                time.sleep(1.1)
-                results = run_batch(args.base, key, model, texts[:conc], args.generate, conc,
-                                    args.timeout, args.stream)
-                sampler.stop()
-                rows = result_rows(results, label=args.label, model=model, context=context,
-                                   target=target, generate=args.generate, concurrency=conc,
-                                   repeat=rep, samplers=sampler)
-                for row in rows:
-                    line = json.dumps(row)
-                    print(line, flush=True)
-                    if args.out:
-                        with open(args.out, "a", encoding="utf-8") as fh:
-                            fh.write(line + "\n")
-                summary = summary_row(results, rows, label=args.label, model=model,
-                                      context=context, target=target, generate=args.generate,
-                                      concurrency=conc, repeat=rep)
-                line = json.dumps(summary)
-                print(line, flush=True)
-                if args.out:
-                    with open(args.out, "a", encoding="utf-8") as fh:
-                        fh.write(line + "\n")
-                print(f"{conc:>4} {target:>9} {summary['prompt_tokens']:>9} {args.generate:>5} "
-                      f"{str(summary['pp_tok_s_mean']):>9} {str(summary['tg_tok_s_mean']):>9} "
-                      f"{summary['wall_s']:>9} {str(summary['agg_tg_tok_s']):>9} "
-                      f"{summary['requests_ok']:>4} {str(summary['queue_max_s']):>9}", flush=True)
-
-    return 0
-
-
-def parse_agent_concurrency(value, parser: argparse.ArgumentParser) -> int:
-    if value is None:
-        return AGENTIC_CONCURRENCY
-    try:
-        concurrency = int(str(value).strip())
-    except ValueError:
-        parser.error("agentic --concurrency takes one integer; use --one-shot for a ladder")
-    if concurrency < 1:
-        parser.error("--concurrency must be positive")
-    return concurrency
-
-
 def main() -> int:
-    parser = build_parser()
-    args = parser.parse_args()
-
-    start = AGENTIC_START
-    concurrency = AGENTIC_CONCURRENCY
-    if args.one_shot:
-        if args.start is not None:
-            parser.error("--start is agentic-only; use --one-shot without --start")
+    args_cli = sys.argv[1:]
+    if len(args_cli) == 2 and args_cli[0] == "--concurrency":
+        try:
+            concurrency = int(args_cli[1])
+        except ValueError:
+            concurrency = None
+        if concurrency in AGENT_CONCURRENCIES:
+            concurrencies = (concurrency,)
+        else:
+            concurrency = None
     else:
-        if args.sizes is not None or args.ladder is not None:
-            parser.error("--sizes/--ladder are one-shot only; add --one-shot")
-        if args.repeat != 1:
-            parser.error("--repeat is one-shot only; add --one-shot")
-        if args.stream:
-            parser.error("--stream is one-shot only; agentic mode is non-streaming")
-        if args.generate < 1:
-            parser.error("--generate must be positive")
-        if args.calibrate_chars < 1:
-            parser.error("--calibrate-chars must be positive")
-        start = AGENTIC_START if args.start is None else args.start
-        if start < 1:
-            parser.error("--start must be positive")
-        concurrency = parse_agent_concurrency(args.concurrency, parser)
-
-    key = Path(args.key_file).read_text().strip()
-    model, detected = model_info(args.base, key)
-    model = args.model or model
+        concurrency = None
+    if concurrency is None:
+        print("usage: bench.py --concurrency {2,3,5}  (required; runs one stage of the fixed protocol)",
+              file=sys.stderr)
+        return 2
+    try:
+        key = DEFAULT_KEY.read_text().strip()
+    except OSError as exc:
+        print(f"could not read API key {DEFAULT_KEY}: {exc}", file=sys.stderr)
+        return 2
+    model, detected = model_info(BASE, key)
     if not model:
-        print("could not read /v1/models; pass --model", file=sys.stderr)
+        print("could not read /v1/models", file=sys.stderr)
         return 2
-    context = args.context or detected
-
-    if args.one_shot:
-        return run_one_shot(args, key, model, context)
-
+    context = detected
     if context <= 0:
-        print("could not determine context; pass --context "
-              "(agentic mode needs the served context)", file=sys.stderr)
+        print("could not determine served context from /v1/models", file=sys.stderr)
         return 2
-    targets = agentic_targets(start, context, args.generate)
+    targets = agentic_targets(AGENTIC_START, context, DEFAULT_GENERATE)
     if not targets:
-        print(f"context {context} leaves no room for --generate {args.generate} "
+        print(f"context {context} leaves no room for generate {DEFAULT_GENERATE} "
               f"and safety {AGENTIC_SAFETY}", file=sys.stderr)
         return 2
-    return run_agentic(args, key, model, context, targets, concurrency)
+    tools = AGENT_TOOLS if supports_tools(BASE, key) else None
+    rc = 0
+    for concurrency in concurrencies:
+        print(f"\n=== agents={concurrency} ===", flush=True)
+        args = SimpleNamespace(
+            base=BASE,
+            generate=DEFAULT_GENERATE,
+            label=f"agents-{concurrency}",
+            timeout=DEFAULT_TIMEOUT,
+            calibrate_chars=CALIBRATE_CHARS,
+            warmup=WARMUP,
+            out=None,
+            tools=tools,
+        )
+        run_rc = run_agentic(args, key, model, context, targets, concurrency)
+        if run_rc:
+            rc = run_rc
+    return rc
 
 
 if __name__ == "__main__":

@@ -27,6 +27,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # clock sweep; leave it absent when the model+engine has no measured value.
 GPU_CLOCK_HINTS=(
     # "rtx_5060_ti/basalt/qwen4-nvfp4=1700"
+    "rtx_5060_ti/basalt/mistral5-nano=1400"
 )
 
 # Print the suggested root command for a profile's measured GPU clock, if any.

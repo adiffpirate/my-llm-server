@@ -22,7 +22,7 @@ Usage: ./down.sh [--model|--webui|--all] [--delete-data] [--yes]
   --yes           Do not ask before deleting data. Required without a terminal.
 
 Without a target on a terminal, asks which of the two to stop.
-The llama.cpp and Strata Qwen4 `models/` directories are host bind mounts and are never deleted.
+The llama.cpp, Strata Qwen4 and Basalt (Qwen4 and Mistral 5 Nano) files under `models/` are host bind mounts and are never deleted.
 Environment overrides: LLM_DOWN_TARGET=model|webui|all, LLM_DELETE_DATA=1.
 EOF
 }
@@ -131,7 +131,7 @@ delete_volume_list() {
 delete_data() {
     local what model_volumes=()
     case "$TARGET" in
-        model) what="the LLM Docker model data (llm-server-*-strata-data, llm-server-*-sglang-data and llm-server-*-basalt-data; llama.cpp, Strata and Basalt Qwen4 models live in ./models)" ;;
+        model) what="the LLM Docker model data (llm-server-*-strata-data, llm-server-*-sglang-data and llm-server-*-basalt-data; llama.cpp, Strata and Basalt models live in ./models)" ;;
         webui) what="OpenWebUI data (accounts and chats)" ;;
         all) what="the LLM model data and OpenWebUI data (accounts and chats)" ;;
     esac
@@ -170,7 +170,7 @@ EOF
         else
             printf 'Model Docker volumes were kept. Use --delete-data to remove them.\n'
         fi
-        printf 'llama.cpp, Strata Qwen4 and Basalt Qwen4 models under ./models are host bind mounts and were not deleted.\n'
+        printf 'llama.cpp, Strata Qwen4 and Basalt (Qwen4 and Mistral 5 Nano) models under ./models are host bind mounts and were not deleted.\n'
         ;;
     webui)
         cat <<'EOF'
@@ -196,6 +196,6 @@ EOF
         else
             printf 'Kept on disk: model Docker volumes. Use --delete-data to remove them.\n'
         fi
-        printf 'llama.cpp, Strata Qwen4 and Basalt Qwen4 models under ./models are host bind mounts and were not deleted.\n'
+        printf 'llama.cpp, Strata Qwen4 and Basalt (Qwen4 and Mistral 5 Nano) models under ./models are host bind mounts and were not deleted.\n'
         ;;
 esac

@@ -5,7 +5,7 @@
 # experts, its FP4 QSA KV cache, and the in-checkpoint MTP head. The upstream
 # 16 GB recipe is experimental and targets 64 GB of host RAM; this profile
 # defaults to the same memory-saving knobs but asks for the full 1M context
-# and five concurrent slots. See setup/rtx_5060_ti/README.md for measured
+# and five concurrent slots. See setup/rtx_5060_ti/sglang/qwen4-35b-a3b/README.md for measured
 # limits on the 52 GB reference host.
 
 set -Eeuo pipefail
