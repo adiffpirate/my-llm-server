@@ -1,0 +1,6 @@
+Script started on 2026-12-23 13:14:13+00:00 [COMMAND="LLM_CONFIG="/tmp/opencode/apitest.Y4jKwQ/config" bash -c 'source lib/common.sh; ensure_api_key; echo "key=$(cat "$API_KEY_FILE") mode=$(stat -c %a "$API_KEY_FILE")"' /dev/null" <not executed on terminal>]
+
+API key (leave blank to generate one): 
+key=1f3f7c03c95fc798e8c9c9b835cc6fb68f7ba26ea887cb822027a6def935d125 mode=600
+
+Script done on 2026-12-23 13:14:13+00:00 [COMMAND_EXIT_CODE="0"]

@@ -7,7 +7,7 @@
 | Field | Value |
 | --- | --- |
 | Hardware / engine | `rtx_5060_ti` / `basalt` 0.11.0 + Mistral 5 IQ/GGUF patch (`basalt-5060ti:0.11.0-mistral5-iq-cuda13`, source commit 3026ac3 with `moe_sort` fix) |
-| Model / pack / quant | Mistral 5 Nano Preview **Unsloth UD-Q3_K_XL 3-bit** (GGUF source: mixed MXFP4 up + IQ3_S/IQ3_XXS down experts, converted locally to `Mistral-5-Nano-Preview-UD-Q3_K_XL.basalt`) |
+| Model / pack / quant | Mistral 5 Nano Preview **Unsloth UD-Q3_K_XL 3-bit**: experts 47,198,502,912 B (16 layers 39/39 MXFP4, 9 layers 39/21 IQ3_S down, 4 layers 39/18 IQ3_XXS down), converted pack `Mistral-5-Nano-Preview-UD-Q3_K_XL.basalt` 56,796,251,435 B (52.9 GiB), SHA-256 `6f54ff0d…43a65d7` |
 | Published quality | Unsloth: 49.91 GB, top-1 **96.28%**, mean KLD **0.0081** (vs lossless UD-Q8_K_XL); Llmmatias independent: top-1 97.26%, KLD 0.00600 |
 | Profile path | `setup/rtx_5060_ti/basalt/run.sh` (`LLM_MODEL=mistral5-nano-3bit`) |
 | Service / preset | `llm-server-rtx_5060_ti-basalt.service` |
@@ -33,13 +33,15 @@
   - Unsloth `NemoChonk-Nano-95B-A7B-Preview-GGUF`: `UD-Q3_K_XL` 49,906,151,968 B (3-bit; MXFP4 up + IQ3_S/IQ3_XXS down), top-1 96.28%, KLD 0.0081; `UD-IQ3_XXS` 41,400,149,536 B top-1 92.19%, KLD 0.0418 (rejected: much worse quality); `UD-Q2_K_XL` 38.33 GB 2-bit (rejected).
   - AtomicChat `Q3_K_M` 47,567,111,936 B, Q3_K up/Q4_K down, no MTP head (rejected: no MTP, no comparable published KLD).
   - No published 3-bit `.basalt` pack exists; open PR #3994 (`mistral5: NemoChonk GGUF conversion and IQ expert support`) adds per-layer expert types, native decode kernels, MMQ prompt path, and `nemochonk_gguf.py` converter; ported onto v0.11.0 with conflict resolution (`mistral5-iq-pr3994-on-v0.11.0.patch`).
-- [x] Chosen source: Unsloth `UD-Q3_K_XL` main GGUF + `mmproj-BF16.gguf` + `mtp-...-BF16.gguf` (same tokenizer/MTP release; BF16 MTP to avoid double rounding).
-- [x] Host RAM/VRAM/disk checked; old unused Qwen4 model copies + unused Strata volume removed to make room (52 GiB RAM, 16 GiB VRAM, 185+ GB free before source download).
+- [x] Chosen source: Unsloth `UD-Q3_K_XL` main GGUF (`47fc2bff…87821`, 49,906,151,968 B) + `mmproj-BF16.gguf` (`6bbdcc3e…1087b`, 3,375,479,264 B) + `mtp-...-BF16.gguf` (`fd94a3c4…c0869`, 5,113,063,712 B) (same tokenizer/MTP release; BF16 MTP to avoid double rounding).
+- [x] Host RAM/VRAM/disk checked; old unused Qwen4 model copies + unused Strata volume removed to make room (52 GiB RAM, 16 GiB VRAM, 180+ GB free before source download).
+- [x] Local conversion with patched `tools/convert/convert.py --gguf ... --mmproj ... --compat-bf16 --name ...` succeeded: pack 56,796,251,435 B, experts 47,198,502,912 B (legacy v6 layout: 16x 39/39, 9x 39/21, 4x 39/18 + MTP last), `gguf` section 9,554,886,656 B, 1048 non-expert tensors, vision/MTP kv present. Source GGUFs kept temporarily until smoke test then deleted.
 - [ ] Vision plan verified with real image (converter embeds Pixtral BF16 from `mmproj-BF16.gguf`; must smoke test).
 
 ## 2. Install and installer contract
 
-- [x] Installer supports `--dry-run` and `--select-only`; unknown flags die (inherited/verified after edit)
+- [x] Installer supports `--dry-run` and `--select-only`; unknown flags die (verified `--dry-run` and alias `q3xl` `--select-only`)
+- [x] Patched engine build was first compiled on the Ubuntu 26 host (glibc 2.43) and failed container smoke (`GLIBC_2.43 not found` in Ubuntu 24.04 runtime); switched the installer build path to a `nvidia/cuda:13.0.2-devel-ubuntu24.04` builder container so binaries link against the runtime's glibc 2.39.
 - [ ] Honors exported `LLM_MODEL`/aliases and skips menu
 - [ ] Rootless Docker, `setup_user_env`, LAN `0.0.0.0`, generated API key, hardened Compose
 - [ ] `CONFIG_SIG` covers all knobs; `TEMPLATE_VERSION` bumped for patched engine/profile

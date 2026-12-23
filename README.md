@@ -164,7 +164,7 @@ SGLang's version-specific image patches, CPU-vision limitation and Qwen4 details
 
 Both listeners bind to `0.0.0.0` by default. Model servers must stay LAN-bound (`0.0.0.0` or a LAN address; never loopback only — see `AGENTS.md`).
 
-The model API requires the generated key. OpenWebUI is LAN-wide; create its admin account immediately, and do not expose it directly to the internet without TLS and a reverse proxy.
+The model API requires the key in `~/.config/llm-server/api-key`. Pass `LLM_API_KEY="your-key" ./up.sh` to set a deterministic key (letters, digits and `._~+/=-`); it overrides an existing key file. Otherwise an existing key is reused, and on a fresh interactive install you are asked for one (leave blank to generate a random key); non-interactive installs generate one. OpenWebUI is LAN-wide; create its admin account immediately, and do not expose it directly to the internet without TLS and a reverse proxy.
 
 ## Storage and configuration
 

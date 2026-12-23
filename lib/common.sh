@@ -301,21 +301,43 @@ http_ok() {
     curl -fsS --max-time 5 "$1" >/dev/null 2>&1
 }
 
+write_secret_file() {
+    local file="$1" value="$2" old_umask
+    mkdir -p "$LLM_CONFIG"
+    chmod 700 "$LLM_CONFIG"
+    old_umask="$(umask)"
+    umask 077
+    printf '%s\n' "$value" > "$file"
+    umask "$old_umask"
+    chmod 600 "$file"
+}
+
 ensure_secret_file() {
     local file="$1"
     mkdir -p "$LLM_CONFIG"
     chmod 700 "$LLM_CONFIG"
     if [[ ! -s "$file" ]]; then
-        local old_umask
-        old_umask="$(umask)"
-        umask 077
-        openssl rand -hex 32 > "$file"
-        umask "$old_umask"
+        write_secret_file "$file" "$(openssl rand -hex 32)"
     fi
     chmod 600 "$file"
 }
 
 ensure_api_key() {
+    local key="${LLM_API_KEY:-}"
+    if [[ -z "$key" && ! -s "$API_KEY_FILE" && -t 0 ]]; then
+        printf 'API key (leave blank to generate one): ' >&2
+        IFS= read -r -s key || key=""
+        printf '\n' >&2
+    fi
+    if [[ -n "$key" ]]; then
+        [[ "$key" =~ ^[A-Za-z0-9._~+/=-]+$ ]] || \
+            die "LLM_API_KEY must be non-empty text using only letters, digits and . _ ~ + / = - (no spaces or quotes)."
+        if [[ ! -s "$API_KEY_FILE" || "$(<"$API_KEY_FILE")" != "$key" ]]; then
+            write_secret_file "$API_KEY_FILE" "$key"
+        fi
+        chmod 600 "$API_KEY_FILE"
+        return 0
+    fi
     ensure_secret_file "$API_KEY_FILE"
 }
 

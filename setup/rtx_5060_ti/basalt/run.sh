@@ -76,6 +76,7 @@ BASALT_SOURCE_URL="https://github.com/jesdga95/basalt/archive/refs/tags/$BASALT_
 BASALT_PATCH_FILE="$SCRIPT_DIR/mistral5-nano/mistral5-iq-pr3994-on-v0.11.0.patch"
 BASALT_IMAGE_REPO="basalt-5060ti"
 BASALT_BASE_IMAGE="${LLM_BASALT_BASE_IMAGE:-nvidia/cuda:13.0.2-runtime-ubuntu24.04}"
+BASALT_BUILDER_IMAGE="${LLM_BASALT_BUILDER_IMAGE:-nvidia/cuda:13.0.2-devel-ubuntu24.04}"
 IMAGE="${LLM_BASALT_IMAGE:-$BASALT_IMAGE_REPO:$BASALT_BUILD_TAG-cuda13}"
 BASALT_CACHE="$LLM_STATE/basalt-release/$BASALT_VERSION"
 BASALT_PATCH_MARKER="$BASALT_CACHE/.patched-$BASALT_PATCH"
@@ -171,8 +172,8 @@ case "$PROFILE_KEY" in
         MODEL_DIR="$MODEL_ROOT/mistral5-nano-3bit"
         MODEL_REPO="unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
         MODEL_FILE="Mistral-5-Nano-Preview-UD-Q3_K_XL.basalt"
-        MODEL_SIZE=0
-        MODEL_SHA=""
+        MODEL_SIZE=56796251435
+        MODEL_SHA="6f54ff0d18e670ee57157326b1cf32de267e7771a824a050e7ddb657a43a65d7"
         MODEL_SOURCE_SHOW="unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF / NemoChonk-Nano-95B-A7B-Preview-UD-Q3_K_XL.gguf + mmproj-BF16.gguf + mtp-BF16.gguf -> $MODEL_FILE"
         DEFAULT_ALIAS="mistral5-nano-3bit"
         DEFAULT_CONTEXT="384k"
@@ -603,39 +604,38 @@ ensure_basalt_patch_source() {
 build_basalt_patch() {
     local src_root
     src_root="$(ensure_basalt_patch_source)"
-    local build_dir="$src_root/build"
-    local cc="" cxx="" nvcc=""
-    local candidate
-    for candidate in gcc-14 gcc-13 gcc; do
-        if command -v "$candidate" >/dev/null 2>&1; then cc="$candidate"; break; fi
-    done
-    for candidate in g++-14 g++-13 g++; do
-        if command -v "$candidate" >/dev/null 2>&1; then cxx="$candidate"; break; fi
-    done
-    for candidate in /usr/local/cuda/bin/nvcc "$(command -v nvcc 2>/dev/null || true)"; do
-        if [[ -n "$candidate" && -x "$candidate" ]]; then nvcc="$candidate"; break; fi
-    done
-    [[ -n "$cc" && -n "$cxx" ]] || die "Building patched Basalt needs GCC 13+ (gcc/g++); install gcc-13/g++-13 or gcc-14/g++-14."
-    (( "$("$cxx" -dumpversion | cut -d. -f1)" >= 13 )) || die "Building patched Basalt needs GCC 13+; found $cxx $("$cxx" -dumpversion)."
-    command -v cmake >/dev/null 2>&1 || die "Building patched Basalt needs cmake."
-    command -v ninja >/dev/null 2>&1 || die "Building patched Basalt needs ninja."
-    [[ -n "$nvcc" ]] || die "Building patched Basalt needs CUDA 13 nvcc (or newer) for sm_120."
-    log "Building patched Basalt $BASALT_BUILD_TAG from source ($BASALT_PATCH_FILE)."
-    if [[ ! -f "$build_dir/build.ninja" ]]; then
-        cmake -S "$src_root" -B "$build_dir" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            "-DBASALT_MODELS=mistral5;qwen4exp" \
-            -DBASALT_PYTHON_ENV=OFF -DBASALT_CUDA_RUNPATH=OFF -DBUILD_TESTING=OFF \
-            -DCMAKE_CUDA_ARCHITECTURES=120 \
-            -DCMAKE_C_COMPILER="$cc" -DCMAKE_CXX_COMPILER="$cxx" \
-            -DCMAKE_CUDA_COMPILER="$nvcc" -DCMAKE_CUDA_HOST_COMPILER="$cxx" || \
-            die "Configuring the patched Basalt source failed."
-    fi
-    cmake --build "$build_dir" -j "$(nproc)" --target basalt basalt-vision basalt-bench basalt-device || \
+    local builder_tag="basalt-iq-builder:$BASALT_BUILD_TAG"
+    local dockerfile="$LLM_STATE/basalt-release/Dockerfile.builder-$BASALT_BUILD_TAG"
+    local cname="basalt-iq-builder-$$"
+    log "Building patched Basalt $BASALT_BUILD_TAG inside $BASALT_BUILDER_IMAGE (one-time)."
+    cat > "$dockerfile" <<EOF
+FROM $BASALT_BUILDER_IMAGE
+RUN apt-get update \\
+    && apt-get install -y --no-install-recommends ca-certificates cmake ninja-build gcc g++ patch \\
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . /src
+RUN cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \\
+      "-DBASALT_MODELS=mistral5;qwen4exp" -DBASALT_PYTHON_ENV=OFF -DBASALT_CUDA_RUNPATH=OFF -DBUILD_TESTING=OFF \\
+      -DCMAKE_CUDA_ARCHITECTURES=120 -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \\
+    && cmake --build build -j\$(nproc) --target basalt basalt-vision basalt-bench basalt-device
+CMD ["true"]
+EOF
+    if ! docker build --progress=plain -t "$builder_tag" -f "$dockerfile" "$src_root" || \
+       ! docker create --name "$cname" "$builder_tag" >/dev/null; then
+        rm -f "$dockerfile"
         die "Building patched Basalt $BASALT_BUILD_TAG failed."
+    fi
+    rm -f "$dockerfile"
     mkdir -p "$BASALT_CACHE/bin"
-    cp -f "$build_dir/bin/basalt" "$build_dir/bin/basalt-vision" "$build_dir/bin/basalt-bench" "$build_dir/bin/basalt-device" \
-        "$BASALT_CACHE/bin/"
+    for bin in basalt basalt-vision basalt-bench basalt-device; do
+        docker cp "$cname:/src/build/bin/$bin" "$BASALT_CACHE/bin/$bin" >/dev/null || {
+            docker rm -f "$cname" >/dev/null 2>&1 || true
+            die "Could not copy built $bin out of the builder image."
+        }
+    done
+    docker rm -f "$cname" >/dev/null 2>&1 || true
+    docker rmi "$builder_tag" >/dev/null 2>&1 || true
     printf 'Basalt %s + %s (%s)\n' "$BASALT_VERSION" "$BASALT_PATCH" "$(sha256sum "$BASALT_PATCH_FILE" | awk '{print $1}')" \
         > "$BASALT_PATCH_MARKER"
 }
